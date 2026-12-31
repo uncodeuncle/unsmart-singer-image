@@ -9,7 +9,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     SEP_MODEL_DIR=/app/sep_models
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ffmpeg git libsndfile1 ca-certificates curl \
+        ffmpeg git libsndfile1 ca-certificates curl build-essential \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
