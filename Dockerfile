@@ -25,9 +25,9 @@ RUN pip install --upgrade pip && pip install \
     huggingface-hub>=0.28.1 \
     munch==4.0.0 \
     einops==0.8.0 \
-    descript-audio-codec==1.0.0 \
     pydub==0.25.1 \
     transformers==4.46.3 \
+    accelerate==1.1.1 \
     soundfile==0.12.1 \
     numpy==1.26.4 \
     hydra-core==1.3.2 \
