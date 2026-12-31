@@ -1,0 +1,28 @@
+name: Repack Clean Docker v2s2 Manifest (v2)
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/repack-v2.yml"
+permissions:
+  contents: read
+  packages: write
+jobs:
+  repack:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install skopeo
+        run: sudo apt-get update && sudo apt-get install -y skopeo
+      - name: Copy amd64 manifest cleanly as Docker v2s2 without OCI attestation index
+        env:
+          GH_ACTOR: ${{ github.actor }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          skopeo copy \
+            --override-os linux --override-arch amd64 \
+            --format v2s2 \
+            --src-creds "${GH_ACTOR}:${GH_TOKEN}" \
+            --dest-creds "${GH_ACTOR}:${GH_TOKEN}" \
+            docker://ghcr.io/uncodeuncle/unsmart-singer-image:v1 \
+            docker://ghcr.io/uncodeuncle/unsmart-singer-image:v2
+          skopeo inspect --raw docker://ghcr.io/uncodeuncle/unsmart-singer-image:v2 | head -c 400
