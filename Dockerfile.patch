@@ -1,2 +1,3 @@
 FROM ghcr.io/uncodeuncle/unsmart-singer-image:v2
+RUN pip install --no-cache-dir --no-deps descript-audio-codec==1.0.0 argbind
 COPY server.py /app/server.py
