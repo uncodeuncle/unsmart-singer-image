@@ -1,0 +1,228 @@
+"""Aliyun FC 3.0 Serverless GPU Singing Voice Conversion Service (Unsmart).
+
+Single-request HTTP API (port 9000):
+- GET  /health -> GPU status & model warmup state
+- POST /sing   -> Multipart (`song`, `ref`, `steps`, `acapella`, `auto_f0`, `semi_tone_shift`)
+                  Runs GPU UVR-MDX-Net vocal separation + Seed-VC F0 44kHz singing conversion
+                  + studio 48kHz stereo MP3 mixing, returning raw `audio/mpeg`.
+"""
+
+from __future__ import annotations
+
+import hmac
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any
+
+from fastapi import FastAPI, File, Form, Header, HTTPException, Response, UploadFile
+import torch
+
+os.environ.setdefault("HF_HUB_CACHE", "/app/seed-vc/checkpoints/hf_cache")
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
+SEEDVC_DIR = Path("/app/seed-vc")
+SEP_MODEL_DIR = Path(os.environ.get("SEP_MODEL_DIR", "/app/sep_models"))
+SEP_MODEL_NAME = os.environ.get("SEP_MODEL_NAME", "UVR-MDX-NET-Inst_HQ_3.onnx")
+API_TOKEN = os.environ.get("SINGER_API_TOKEN", "").strip()
+
+app = FastAPI(title="Unsmart FC Serverless GPU Singer", version="1.0.0")
+
+_LOCK = threading.Lock()
+_SEP_INSTANCE: Any = None
+
+
+def _auth_check(token_header: str | None) -> None:
+    if not API_TOKEN:
+        return
+    given = (token_header or "").strip()
+    if not given or not hmac.compare_digest(given, API_TOKEN):
+        raise HTTPException(status_code=401, detail="Invalid X-Singer-Token")
+
+
+def _get_separator() -> Any:
+    global _SEP_INSTANCE
+    if _SEP_INSTANCE is None:
+        from audio_separator.separator import Separator
+
+        sep = Separator(model_file_dir=str(SEP_MODEL_DIR), output_format="WAV")
+        sep.load_model(model_filename=SEP_MODEL_NAME)
+        _SEP_INSTANCE = sep
+    return _SEP_INSTANCE
+
+
+def _separate_vocal_and_bg(song_path: Path, work_dir: Path) -> tuple[Path | None, Path | None]:
+    sep = _get_separator()
+    sep.output_dir = str(work_dir)
+    out_files = sep.separate(str(song_path))
+    vocal_p: Path | None = None
+    bg_p: Path | None = None
+    for item in out_files or []:
+        p = Path(item)
+        if not p.is_absolute():
+            p = work_dir / p
+        if not p.is_file():
+            continue
+        low = p.name.lower()
+        if "vocal" in low and "no_vocal" not in low and "instrumental" not in low:
+            vocal_p = p
+        elif any(k in low for k in ("instrumental", "no_vocal", "background", "accompaniment")):
+            bg_p = p
+    return vocal_p, bg_p
+
+
+def _run_seed_vc(
+    vocal_wav: Path,
+    ref_wav: Path,
+    out_dir: Path,
+    *,
+    steps: int = 25,
+    auto_f0: bool = True,
+    semi_tone_shift: int = 0,
+) -> Path:
+    cmd = [
+        sys.executable,
+        str(SEEDVC_DIR / "inference.py"),
+        "--source", str(vocal_wav),
+        "--target", str(ref_wav),
+        "--output", str(out_dir),
+        "--diffusion-steps", str(max(10, min(50, int(steps)))),
+        "--length-adjust", "1.0",
+        "--inference-cfg-rate", "0.7",
+        "--f0-condition", "True",
+        "--auto-f0-adjust", "True" if auto_f0 else "False",
+        "--semi-tone-shift", str(int(semi_tone_shift)),
+        "--fp16", "True" if torch.cuda.is_available() else "False",
+    ]
+    env = dict(os.environ)
+    env["HF_HUB_CACHE"] = str(SEEDVC_DIR / "checkpoints" / "hf_cache")
+    proc = subprocess.run(
+        cmd,
+        cwd=str(SEEDVC_DIR),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=240,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "")[-500:]
+        raise RuntimeError(f"Seed-VC failed (rc={proc.returncode}): {err}")
+    wavs = sorted(out_dir.glob("vc_*.wav"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not wavs:
+        wavs = sorted(out_dir.glob("*.wav"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not wavs:
+        raise RuntimeError("Seed-VC produced no output wav")
+    return wavs[0]
+
+
+def _mix_to_mp3(kirara_vocal: Path, bg_wav: Path | None, out_mp3: Path, acapella: bool) -> None:
+    if (not acapella) and bg_wav and bg_wav.is_file():
+        filt = (
+            "[0:a]aresample=48000,highpass=f=85,volume=1.18[v];"
+            "[1:a]aresample=48000,volume=0.68[b];"
+            "[v][b]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,alimiter=limit=0.92[out]"
+        )
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(kirara_vocal), "-i", str(bg_wav),
+            "-filter_complex", filt, "-map", "[out]",
+            "-ar", "48000", "-ac", "2", "-b:a", "192k", str(out_mp3),
+        ]
+    else:
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(kirara_vocal),
+            "-af", "aresample=48000,highpass=f=85,volume=1.08,alimiter=limit=0.92",
+            "-ar", "48000", "-ac", "2", "-b:a", "192k", str(out_mp3),
+        ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    if proc.returncode != 0 or not out_mp3.is_file():
+        raise RuntimeError(f"ffmpeg mix failed: {proc.stderr[:300]}")
+
+
+@app.get("/health")
+def health() -> dict[str, Any]:
+    cuda_ok = torch.cuda.is_available()
+    return {
+        "ok": True,
+        "cuda": cuda_ok,
+        "gpu": torch.cuda.get_device_name(0) if cuda_ok else "cpu",
+        "sep_ready": _SEP_INSTANCE is not None,
+    }
+
+
+@app.post("/sing")
+async def sing(
+    song: UploadFile = File(...),
+    ref: UploadFile = File(...),
+    steps: int = Form(25),
+    acapella: bool = Form(False),
+    auto_f0: bool = Form(True),
+    semi_tone_shift: int = Form(0),
+    skip_separate: bool = Form(False),
+    x_singer_token: str | None = Header(default=None),
+) -> Response:
+    _auth_check(x_singer_token)
+    t0 = time.monotonic()
+    song_bytes = await song.read()
+    ref_bytes = await ref.read()
+    if not song_bytes or not ref_bytes:
+        raise HTTPException(status_code=400, detail="song and ref audio files are required")
+
+    with _LOCK:
+        with tempfile.TemporaryDirectory(prefix="fc-sing-") as td:
+            wdir = Path(td)
+            raw_song = wdir / f"song{Path(song.filename or 'song.mp3').suffix or '.mp3'}"
+            raw_ref = wdir / f"ref{Path(ref.filename or 'ref.wav').suffix or '.wav'}"
+            raw_song.write_bytes(song_bytes)
+            raw_ref.write_bytes(ref_bytes)
+
+            vocal_p: Path | None = None
+            bg_p: Path | None = None
+            if not skip_separate:
+                try:
+                    vocal_p, bg_p = _separate_vocal_and_bg(raw_song, wdir)
+                except Exception as exc:
+                    print(f"[warn] vocal separation failed, falling back to full mix: {exc}", flush=True)
+                    vocal_p, bg_p = None, None
+
+            src_audio = vocal_p if (vocal_p and vocal_p.is_file()) else raw_song
+            vc_in = wdir / "vc_in.wav"
+            ref_in = wdir / "ref_in.wav"
+            subprocess.run(
+                ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(src_audio), "-ar", "44100", "-ac", "1", str(vc_in)],
+                check=True,
+                timeout=30,
+            )
+            subprocess.run(
+                ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(raw_ref), "-ar", "44100", "-ac", "1", str(ref_in)],
+                check=True,
+                timeout=30,
+            )
+
+            out_dir = wdir / "vc_out"
+            out_dir.mkdir(exist_ok=True)
+            kirara_wav = _run_seed_vc(
+                vc_in,
+                ref_in,
+                out_dir,
+                steps=steps,
+                auto_f0=auto_f0,
+                semi_tone_shift=semi_tone_shift,
+            )
+
+            out_mp3 = wdir / "final.mp3"
+            _mix_to_mp3(kirara_wav, bg_p, out_mp3, acapella=acapella)
+            mp3_bytes = out_mp3.read_bytes()
+
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    return Response(
+        content=mp3_bytes,
+        media_type="audio/mpeg",
+        headers={"X-Elapsed-Ms": str(elapsed_ms)},
+    )
