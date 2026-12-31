@@ -1,0 +1,62 @@
+name: Patch & Self-Test Singer Image (v3)
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "server.py"
+      - "Dockerfile.patch"
+      - ".github/workflows/patch-v3.yml"
+permissions:
+  contents: read
+  packages: write
+jobs:
+  patch-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/share/swift
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build v3 overlay from v2
+        run: docker build -f Dockerfile.patch -t ghcr.io/uncodeuncle/unsmart-singer-image:v3 .
+      - name: Live self-test /health and /sing (CPU 2-step smoke)
+        run: |
+          docker run -d --name singer-test -p 9000:9000 ghcr.io/uncodeuncle/unsmart-singer-image:v3
+          sleep 5
+          curl -fsS http://127.0.0.1:9000/health
+          echo ""
+          python3 - << 'PY'
+          import math, struct, wave, urllib.request, urllib.error, uuid
+          def mk_wav(p, freq, dur=1.2):
+              sr = 16000
+              with wave.open(p, "w") as w:
+                  w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr)
+                  frames = b"".join(struct.pack("<h", int(12000 * math.sin(2*math.pi*freq*i/sr))) for i in range(int(sr*dur)))
+                  w.writeframes(frames)
+          mk_wav("/tmp/s.wav", 330.0)
+          mk_wav("/tmp/r.wav", 440.0)
+          b = uuid.uuid4().hex
+          parts = [
+              f'--{b}\r\nContent-Disposition: form-data; name="steps"\r\n\r\n2\r\n'.encode(),
+              f'--{b}\r\nContent-Disposition: form-data; name="acapella"\r\n\r\ntrue\r\n'.encode(),
+              f'--{b}\r\nContent-Disposition: form-data; name="skip_separate"\r\n\r\ntrue\r\n'.encode(),
+              f'--{b}\r\nContent-Disposition: form-data; name="song"; filename="s.wav"\r\nContent-Type: audio/wav\r\n\r\n'.encode() + open("/tmp/s.wav","rb").read() + b"\r\n",
+              f'--{b}\r\nContent-Disposition: form-data; name="ref"; filename="r.wav"\r\nContent-Type: audio/wav\r\n\r\n'.encode() + open("/tmp/r.wav","rb").read() + b"\r\n",
+              f'--{b}--\r\n'.encode(),
+          ]
+          req = urllib.request.Request("http://127.0.0.1:9000/sing", data=b"".join(parts), headers={"Content-Type": f"multipart/form-data; boundary={b}"}, method="POST")
+          try:
+              with urllib.request.urlopen(req, timeout=240) as resp:
+                  d = resp.read()
+                  print("SELF_TEST_PASS:", resp.status, "bytes=", len(d), "elapsed_ms=", resp.headers.get("X-Elapsed-Ms"))
+          except urllib.error.HTTPError as e:
+              print("SELF_TEST_FAIL:", e.code, e.read().decode("utf-8", "replace"))
+              raise SystemExit(1)
+          PY
+          docker logs --tail 40 singer-test
+      - name: Push verified clean Docker v2s2 v3
+        run: docker push ghcr.io/uncodeuncle/unsmart-singer-image:v3

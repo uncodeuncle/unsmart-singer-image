@@ -1,0 +1,2 @@
+FROM ghcr.io/uncodeuncle/unsmart-singer-image:v2
+COPY server.py /app/server.py
