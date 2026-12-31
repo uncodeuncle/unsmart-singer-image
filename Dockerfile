@@ -32,6 +32,9 @@ RUN pip install --upgrade pip && pip install \
     numpy==1.26.4 \
     hydra-core==1.3.2 \
     pyyaml \
+    matplotlib==3.9.2 \
+    pillow \
+    tqdm \
     onnxruntime-gpu==1.19.2 \
     audio-separator==0.24.4
 
@@ -41,4 +44,4 @@ COPY prewarm.py server.py /app/
 RUN python /app/prewarm.py
 
 EXPOSE 9000
-CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "9000", "--workers", "1"]
+CMD ["sh", "-c", "uvicorn server:app --host 0.0.0.0 --port ${PORT:-9000} --workers 1"]
