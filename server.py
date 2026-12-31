@@ -217,7 +217,7 @@ async def sing(
     except Exception as exc:
         tb = traceback.format_exc()
         print(f"[error] /sing failed:\n{tb}", flush=True)
-        raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {str(exc)[:1000]}")
+        raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {str(exc)[-1200:]}")
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     return Response(

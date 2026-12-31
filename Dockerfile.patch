@@ -1,3 +1,4 @@
 FROM ghcr.io/uncodeuncle/unsmart-singer-image:v2
-RUN pip install --no-cache-dir --no-deps descript-audio-codec==1.0.0 argbind
+RUN pip install --no-cache-dir argbind pyloudnorm julius ffmpy ipython rich pystoi torch-stoi flatten-dict markdown2 randomname tensorboard importlib-resources \
+ && pip install --no-cache-dir --no-deps descript-audiotools==0.7.2 descript-audio-codec==1.0.0
 COPY server.py /app/server.py
