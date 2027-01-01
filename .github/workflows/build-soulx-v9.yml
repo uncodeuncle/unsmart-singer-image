@@ -1,0 +1,68 @@
+name: Build & Self-Test SoulX-Singer Dual-Mode Image (soulx-v9 Pure Legato)
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "server_soulx.py"
+      - "Dockerfile.soulx-v9"
+      - ".github/workflows/build-soulx-v9.yml"
+permissions:
+  contents: read
+  packages: write
+jobs:
+  build-soulx-v9:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/share/swift
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build soulx-v9 overlay from soulx-v8
+        run: docker build -f Dockerfile.soulx-v9 -t ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v9 .
+      - name: Verify pure legato F0 continuity, no mid-phrase <SP> chops & clean phrase endings
+        run: |
+          docker run --rm ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v9 python - << 'PY'
+          import sys, numpy as np
+          sys.path.insert(0, "/app/SoulX-Singer")
+          import server_soulx
+
+          assert server_soulx.SERVICE_VERSION == "2.3.2-soulx"
+
+          # 1. Verify NO artificial f0=0 holes punched into consecutive sung syllables (pure legato!)
+          f0 = np.full(40, 320.0, dtype=np.float32)
+          f0[28:30] = 240.0  # phrase-end droop
+          f0[30:40] = 280.0  # residual F0 inside true <SP> breath
+          f0_out = server_soulx._adapt_f0_for_target_consonants(
+              f0, ["zh_ke3", "zh_pian1", "zh_pian1", "<SP>"], [10, 10, 10, 10]
+          )
+          assert np.all(f0_out[:30] > 300.0), f"Artificial legato hole found in sung phrase: {f0_out[:30]}"
+          assert np.all(f0_out[30:40] == 0.0), f"<SP> breath still had F0: {f0_out[30:40]}"
+
+          # 2. Verify short 100ms (5-frame) intra-phrase consonant dip stays unbroken (NO mid-phrase <SP>!)
+          f0_raw = np.full(40, 300.0, dtype=np.float32)
+          f0_raw[10:15] = 0.0  # 100ms consonant transition inside continuous phrase
+          s_ids, s_frs = server_soulx._post_process_aligned_spans_to_slots(
+              [(0, 10), (15, 35)], 40, f0_raw, sil_tol=4, min_sp=3, min_word_frames=4
+          )
+          assert -1 not in s_ids[:-1], f"Short intra-phrase dip falsely split into <SP>: {list(zip(s_ids, s_frs))}"
+
+          # 3. Verify true inter-phrase breath (>= 200ms) IS preserved and softly polished
+          f0_raw2 = np.full(60, 300.0, dtype=np.float32)
+          f0_raw2[18:34] = 0.0  # 320ms true breath
+          s_ids2, s_frs2 = server_soulx._post_process_aligned_spans_to_slots(
+              [(0, 12), (34, 55)], 60, f0_raw2, sil_tol=4, min_sp=3, min_word_frames=4
+          )
+          assert -1 in s_ids2, f"True 320ms breath missing <SP>: {list(zip(s_ids2, s_frs2))}"
+          print("V9_PURE_LEGATO_OK")
+          PY
+          docker run -d --name soulx9-test -p 9000:9000 ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v9
+          sleep 4
+          curl -fsS http://127.0.0.1:9000/health
+          echo ""
+          docker rm -f soulx9-test
+      - name: Push verified soulx-v9
+        run: docker push ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v9

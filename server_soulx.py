@@ -37,7 +37,7 @@ if str(SOULX_DIR) not in sys.path:
 
 PRETRAINED_DIR = Path(os.environ.get("SOULX_WEIGHTS_DIR", "/app/pretrained_models"))
 API_TOKEN = os.environ.get("SINGER_API_TOKEN", "").strip()
-SERVICE_VERSION = "2.3.1-soulx"
+SERVICE_VERSION = "2.3.2-soulx"
 
 DEFAULT_KIRARA_REF_TEXT = "要和我打牌吗 好呀 等我把牌盒拿出来哦 我整理的可整齐了"
 
@@ -1132,15 +1132,15 @@ def _post_process_aligned_spans_to_slots(
         rem_sp = gap - v_ext
 
         if k + 1 < K:
-            if rem_sp >= 4:
-                # True musical breath (>= 80ms unvoiced) between word k and word k+1!
+            if rem_sp >= 9:
+                # True inter-phrase musical breath (>= 180ms unvoiced/quiet) between word k and word k+1!
                 word_len = (eb - sa) + v_ext
                 slot_ids.append(k)
                 slot_frames.append(word_len)
                 slot_ids.append(-1)
                 slot_frames.append(rem_sp)
             else:
-                # Continuous phrase: extend word k through its voiced tail, give 20-60ms unvoiced consonant onset to word k+1
+                # Continuous legato phrase: keep syllables unbroken (never insert choppy mid-phrase <SP>!)
                 word_len = (eb - sa) + v_ext
                 slot_ids.append(k)
                 slot_frames.append(word_len)
@@ -1442,15 +1442,13 @@ def _adapt_f0_for_target_consonants(
     phonemes: list[str],
     frame_counts: list[int],
 ) -> np.ndarray:
-    """Adapt leading 20-60ms consonant onset F0 AND clean <SP> / phrase-end tails without moving vowel melody pitch:
-    - <SP>/<AP> pause slots: strictly zero out residual F0 (eliminates voiced grunts '迎/哼/哈' inside breaths!).
-    - Aspirated/fricative initials (ch/sh/p/t/k/q/c/f/s/x/h): 40-60ms unvoiced onset (f0=0)
-    - Unaspirated affricates (zh/z/j): 20-40ms unvoiced onset (prevents zh -> voiced 'r')
-    - Unaspirated stops (b/d/g): 20ms crisp plosive release
-    - Voiced initials (m/n/l/r/w/y/vowels): back-fill up to 80ms of leading unvoiced gap inherited
-      from an original singer's voiceless consonant (e.g. '手(sh)' -> '面(m)') so onset is warm and full.
-    - Phrase-final syllables (followed by <SP> or song end, length >= 8 frames): clamp wild glottal-fry/throat-close
-      pitch droop/spike (> 1.5st jump on last 4 frames) back to steady note pitch for silky clean endings!
+    """Legato-preserving F0 conditioning for SoulX-Singer control='melody':
+    - Preserves the untouched, continuous original vocal melody F0 across consecutive sung syllables
+      (NEVER punches artificial f0=0 holes before every consonant, which causes staccato word-by-word singing!).
+    - Strictly zeros out residual F0 inside true <SP>/<AP> breath slots (eliminates voiced grunts '迎/哼/哈').
+    - Bridges brief inherited unvoiced dips (<= 80ms) at the start of voiced-initial syllables (m/n/l/r/w/y/vowels)
+      when replacing an original singer's voiceless consonant (e.g. '手(sh)' -> '面(m)') for smooth legato flow.
+    - Stabilizes phrase-final pitch droop (> 1.5st jump on last 4 frames before <SP>/song end).
     """
     out = np.asarray(f0_used, dtype=np.float64).copy()
     n = len(out)
@@ -1467,23 +1465,10 @@ def _adapt_f0_for_target_consonants(
             # CRITICAL: silence/breath slots must NEVER carry residual voiced F0!
             out[a:b] = 0.0
             continue
+
+        # Smoothly bridge brief inherited unvoiced onset gaps on voiced-initial syllables for legato continuity
         cls = _classify_phoneme_onset(ph)
-        if cls in ("voiceless_asp", "voiceless_aff"):
-            if cls == "voiceless_asp":
-                k_uv = 3 if L >= 10 else (2 if L >= 6 else (1 if L >= 4 else 0))
-            else:
-                k_uv = 2 if L >= 7 else (1 if L >= 4 else 0)
-            if k_uv > 0:
-                out[a : a + k_uv] = 0.0
-                body = out[a + k_uv : b]
-                voiced_idx = np.where(body > 1.0)[0]
-                if len(voiced_idx) >= 2 and 0 < int(voiced_idx[0]) <= 3:
-                    first_v = float(body[voiced_idx[0]])
-                    out[a + k_uv : a + k_uv + int(voiced_idx[0])] = first_v
-        elif cls == "voiceless_soft":
-            if L >= 7:
-                out[a] = 0.0
-        elif cls == "voiced":
+        if cls == "voiced":
             seg = out[a:b]
             voiced_idx = np.where(seg > 1.0)[0]
             if len(voiced_idx) >= 2 and 0 < int(voiced_idx[0]) <= 4:
@@ -1517,47 +1502,43 @@ def _polish_phrase_transitions(
     sr: int = 24000,
     hop: int = 480,
 ) -> np.ndarray:
-    """Soften loud synthesized <SP>/<AP> breath grunts between phrases and taper the final note smoothly.
-    - Leaves natural 55ms cosine release after each phrase-final syllable and 35ms clean attack before the next.
-    - Attenuates inter-phrase <SP> pauses (>= 120ms) to -26dB gentle room floor (eliminates loud '哈/哼/迎' gasps!).
-    - Smoothly tapers trailing silence after the song's final syllable over 80ms (zero abrupt cut).
+    """Soften loud synthesized <SP>/<AP> breath grunts ONLY on true inter-phrase pauses (>= 200ms) and song tail:
+    - Leaves natural 65ms cosine release after each phrase-final syllable and 45ms smooth attack before the next.
+    - Uses gentle -22dB room floor (0.08) instead of jarring -120dB vacuum silence so phrasing breathes naturally.
     """
     out = np.asarray(audio_24k, dtype=np.float32).copy()
     n_samp = len(out)
     if n_samp < sr // 2 or not phonemes:
         return out
     n_tok = len(phonemes)
-    floor_gain = 0.05  # -26dB natural quiet room floor (not dead digital zero)
+    floor_gain = 0.08  # -22dB natural quiet room floor (silences loud grunts without dead vacuum cliff)
     pos_f = 0
     for idx, (ph, nf) in enumerate(zip(phonemes, frame_counts)):
         a_f = pos_f
         b_f = pos_f + int(nf)
         pos_f = b_f
-        if ph not in ("<SP>", "<AP>") or nf < 6:
+        if ph not in ("<SP>", "<AP>") or nf < 10:
             continue
         sa = min(n_samp, a_f * hop)
         sb = min(n_samp, b_f * hop)
         gap_s = sb - sa
-        if gap_s < int(0.11 * sr):
+        if gap_s < int(0.19 * sr):
             continue
         has_prev = idx > 0 and any(p not in ("<SP>", "<AP>") for p in phonemes[:idx])
         has_next = (idx + 1 < n_tok) and any(p not in ("<SP>", "<AP>") for p in phonemes[idx + 1 :])
 
         gain = np.full(gap_s, floor_gain, dtype=np.float32)
         if not has_prev and has_next:
-            # Leading silence before first word: smooth fade-in into syllable 0
-            f_up = min(int(0.040 * sr), gap_s // 2)
+            f_up = min(int(0.045 * sr), gap_s // 2)
             if f_up > 1:
                 gain[-f_up:] = floor_gain + (1.0 - floor_gain) * (0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, f_up, dtype=np.float32))))
         elif has_prev and not has_next:
-            # Trailing silence after final word: silky 80ms natural release taper
-            f_dn = min(int(0.085 * sr), gap_s)
+            f_dn = min(int(0.095 * sr), gap_s)
             if f_dn > 1:
                 gain[:f_dn] = floor_gain + (1.0 - floor_gain) * (0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, f_dn, dtype=np.float32))))
         elif has_prev and has_next:
-            # Inter-phrase pause (e.g., 面->可, 转->还, 蛋->等): gentle release + quiet pause + crisp next onset
-            f_dn = min(int(0.055 * sr), int(gap_s * 0.42))
-            f_up = min(int(0.035 * sr), int(gap_s * 0.32))
+            f_dn = min(int(0.065 * sr), int(gap_s * 0.42))
+            f_up = min(int(0.045 * sr), int(gap_s * 0.32))
             if f_dn > 1:
                 gain[:f_dn] = floor_gain + (1.0 - floor_gain) * (0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, f_dn, dtype=np.float32))))
             if f_up > 1:
@@ -2093,8 +2074,8 @@ async def adapt(
     ref_text: str = Form(DEFAULT_KIRARA_REF_TEXT),
     language: str = Form("auto"),
     steps: int = Form(32),
-    svs_cfg: float = Form(3.0),
-    straight_tone: float = Form(0.80),
+    svs_cfg: float = Form(2.1),
+    straight_tone: float = Form(0.65),
     f0_ceiling_hz: float = Form(455.0),
     acapella: bool = Form(True),
     skip_separate: bool = Form(False),
@@ -2271,7 +2252,6 @@ async def adapt(
                 gen_np = np.concatenate(audio_parts) if len(audio_parts) > 1 else audio_parts[0]
                 if acapella:
                     gen_np = _polish_phrase_transitions(gen_np, t_phs, t_fcounts, sr=sr, hop=hop)
-                    gen_np = _gate_long_interlude_hiss(gen_np, f0_used, sr=sr, hop=hop)
                 del infer_prompt
                 if device == "cuda":
                     torch.cuda.empty_cache()
