@@ -1,10 +1,12 @@
-"""Serverless GPU Singing Voice Conversion Service (Unsmart: Cloud Run L4 & Aliyun FC 3.0).
+"""Serverless GPU Singing Voice Conversion Service (Cloud Run L4 & Aliyun FC 3.0).
 
 Single-request HTTP API (port ${PORT:-9000}):
-- GET  /health -> GPU status & model warmup state
-- POST /sing   -> Multipart (`song`, `ref`, `steps`, `acapella`, `auto_f0`, `semi_tone_shift`)
+- GET  /health -> GPU status & version
+- POST /sing   -> Multipart (`song`, `ref`, `steps`, `acapella`, `auto_f0`,
+                  `semi_tone_shift`, `straight_tone`, `cfg_rate`, `f0_ceiling_hz`)
                   Runs GPU UVR-MDX-Net vocal separation + Seed-VC F0 44kHz singing conversion
-                  + studio 48kHz stereo MP3 mixing, returning raw `audio/mpeg`.
+                  with edge-preserving straight-tone (de-vibrato) F0 smoothing and vocal-only
+                  ceiling-safe pitch alignment, returning raw `audio/mpeg`.
 """
 
 from __future__ import annotations
@@ -12,6 +14,7 @@ from __future__ import annotations
 import hmac
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -29,8 +32,9 @@ SEEDVC_DIR = Path("/app/seed-vc")
 SEP_MODEL_DIR = Path(os.environ.get("SEP_MODEL_DIR", "/app/sep_models"))
 SEP_MODEL_NAME = os.environ.get("SEP_MODEL_NAME", "UVR-MDX-NET-Inst_HQ_3.onnx")
 API_TOKEN = os.environ.get("SINGER_API_TOKEN", "").strip()
+SERVICE_VERSION = "1.2.0"
 
-app = FastAPI(title="Unsmart Serverless GPU Singer", version="1.1.0")
+app = FastAPI(title="Serverless GPU Singer", version=SERVICE_VERSION)
 
 _LOCK = threading.Lock()
 
@@ -77,7 +81,13 @@ def _run_seed_vc(
     steps: int = 25,
     auto_f0: bool = True,
     semi_tone_shift: int = 0,
-) -> Path:
+    straight_tone: float = 0.90,
+    cfg_rate: float = 0.55,
+    f0_ceiling_hz: float = 475.0,
+) -> tuple[Path, str]:
+    eff_straight = max(0.0, min(1.0, float(straight_tone)))
+    eff_cfg = max(0.1, min(1.0, float(cfg_rate)))
+    eff_ceil = max(320.0, min(620.0, float(f0_ceiling_hz)))
     cmd = [
         sys.executable,
         str(SEEDVC_DIR / "inference.py"),
@@ -86,10 +96,12 @@ def _run_seed_vc(
         "--output", str(out_dir),
         "--diffusion-steps", str(max(2, min(50, int(steps)))),
         "--length-adjust", "1.0",
-        "--inference-cfg-rate", "0.7",
+        "--inference-cfg-rate", f"{eff_cfg:.2f}",
         "--f0-condition", "True",
         "--auto-f0-adjust", "True" if auto_f0 else "False",
         "--semi-tone-shift", str(int(semi_tone_shift)),
+        "--straight-tone", f"{eff_straight:.2f}",
+        "--f0-ceiling-hz", f"{eff_ceil:.1f}",
         "--fp16", "True" if torch.cuda.is_available() else "False",
     ]
     env = dict(os.environ)
@@ -105,12 +117,19 @@ def _run_seed_vc(
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "")[-1200:]
         raise RuntimeError(f"Seed-VC failed (rc={proc.returncode}): {err}")
+    auto_shift_hdr = ""
+    for line in (proc.stdout or "").splitlines():
+        if "[seed-vc]" in line:
+            print(line, flush=True)
+            m = re.search(r"auto_st=([+-]?\d+(?:\.\d+)?)", line)
+            if m:
+                auto_shift_hdr = m.group(1)
     wavs = sorted(out_dir.glob("vc_*.wav"), key=lambda p: p.stat().st_mtime, reverse=True)
     if not wavs:
         wavs = sorted(out_dir.glob("*.wav"), key=lambda p: p.stat().st_mtime, reverse=True)
     if not wavs:
         raise RuntimeError(f"Seed-VC produced no output wav. stdout={proc.stdout[-400:]}")
-    return wavs[0]
+    return wavs[0], auto_shift_hdr
 
 
 def _mix_to_mp3(kirara_vocal: Path, bg_wav: Path | None, out_mp3: Path, acapella: bool) -> None:
@@ -143,6 +162,7 @@ def health() -> dict[str, Any]:
     cuda_ok = torch.cuda.is_available()
     return {
         "ok": True,
+        "version": SERVICE_VERSION,
         "cuda": cuda_ok,
         "gpu": torch.cuda.get_device_name(0) if cuda_ok else "cpu",
     }
@@ -153,9 +173,12 @@ async def sing(
     song: UploadFile = File(...),
     ref: UploadFile = File(...),
     steps: int = Form(25),
-    acapella: bool = Form(False),
+    acapella: bool = Form(True),
     auto_f0: bool = Form(True),
     semi_tone_shift: int = Form(0),
+    straight_tone: float = Form(0.90),
+    cfg_rate: float = Form(0.55),
+    f0_ceiling_hz: float = Form(475.0),
     skip_separate: bool = Form(False),
     x_singer_token: str | None = Header(default=None),
 ) -> Response:
@@ -166,6 +189,7 @@ async def sing(
     if not song_bytes or not ref_bytes:
         raise HTTPException(status_code=400, detail="song and ref audio files are required")
 
+    auto_shift_hdr = ""
     try:
         with _LOCK:
             with tempfile.TemporaryDirectory(prefix="fc-sing-") as td:
@@ -187,8 +211,9 @@ async def sing(
                 src_audio = vocal_p if (vocal_p and vocal_p.is_file()) else raw_song
                 vc_in = wdir / "vc_in.wav"
                 ref_in = wdir / "ref_in.wav"
+                # Remove sub-bass rumble from isolated vocal before RMVPE F0 extraction
                 subprocess.run(
-                    ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(src_audio), "-ar", "44100", "-ac", "1", str(vc_in)],
+                    ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(src_audio), "-af", "highpass=f=85", "-ar", "44100", "-ac", "1", str(vc_in)],
                     check=True,
                     timeout=30,
                 )
@@ -200,13 +225,16 @@ async def sing(
 
                 out_dir = wdir / "vc_out"
                 out_dir.mkdir(exist_ok=True)
-                kirara_wav = _run_seed_vc(
+                kirara_wav, auto_shift_hdr = _run_seed_vc(
                     vc_in,
                     ref_in,
                     out_dir,
                     steps=steps,
                     auto_f0=auto_f0,
                     semi_tone_shift=semi_tone_shift,
+                    straight_tone=straight_tone,
+                    cfg_rate=cfg_rate,
+                    f0_ceiling_hz=f0_ceiling_hz,
                 )
 
                 out_mp3 = wdir / "final.mp3"
@@ -220,8 +248,15 @@ async def sing(
         raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {str(exc)[-1200:]}")
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
+    resp_headers = {
+        "X-Elapsed-Ms": str(elapsed_ms),
+        "X-Singer-Version": SERVICE_VERSION,
+        "X-Straight-Tone": f"{max(0.0, min(1.0, float(straight_tone))):.2f}",
+    }
+    if auto_shift_hdr:
+        resp_headers["X-Auto-Pitch-Shift"] = auto_shift_hdr
     return Response(
         content=mp3_bytes,
         media_type="audio/mpeg",
-        headers={"X-Elapsed-Ms": str(elapsed_ms)},
+        headers=resp_headers,
     )

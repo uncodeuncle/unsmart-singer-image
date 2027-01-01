@@ -1,11 +1,6 @@
-name: Patch & Self-Test Singer Image (v3)
+name: Patch & Self-Test Singer Image (v3 - archived manual only)
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - "server.py"
-      - "Dockerfile.patch"
-      - ".github/workflows/patch-v3.yml"
 permissions:
   contents: read
   packages: write

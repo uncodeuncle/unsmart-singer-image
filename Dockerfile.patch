@@ -1,4 +1,4 @@
-FROM ghcr.io/uncodeuncle/unsmart-singer-image:v2
-RUN pip install --no-cache-dir argbind pyloudnorm julius ffmpy ipython rich pystoi torch-stoi flatten-dict markdown2 randomname tensorboard importlib-resources \
- && pip install --no-cache-dir --no-deps descript-audiotools==0.7.2 descript-audio-codec==1.0.0
+FROM ghcr.io/uncodeuncle/unsmart-singer-image:v3
+COPY patch_seedvc.py /tmp/patch_seedvc.py
+RUN python /tmp/patch_seedvc.py && rm -f /tmp/patch_seedvc.py
 COPY server.py /app/server.py
