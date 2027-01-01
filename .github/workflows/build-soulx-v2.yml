@@ -1,0 +1,58 @@
+name: Build & Self-Test SoulX-Singer Dual-Mode Image (soulx-v2)
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "server_soulx.py"
+      - "Dockerfile.soulx-v2"
+      - ".github/workflows/build-soulx-v2.yml"
+permissions:
+  contents: read
+  packages: write
+jobs:
+  build-soulx-v2:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/share/swift
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build soulx-v2 overlay from soulx-v1
+        run: docker build -f Dockerfile.soulx-v2 -t ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v2 .
+      - name: Verify SVS + SVC architecture, lyric-to-note alignment, g2pM/ToJyutping, and /health
+        run: |
+          docker run --rm ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v2 python - << 'PY'
+          import sys
+          sys.path.insert(0, "/app/SoulX-Singer")
+          import server_soulx
+          from soulxsinger.models.soulxsinger import SoulXSinger
+          from soulxsinger.utils.data_processor import DataProcessor
+          from soulxsinger.utils.file_utils import load_config
+          from preprocess.tools.note_transcription.model import NoteTranscriber, infer_sample
+          cfg = load_config("/app/SoulX-Singer/soulxsinger/config/soulxsinger.yaml")
+          m = SoulXSinger(cfg)
+          print("SVS_ARCH_OK params_M=", round(sum(p.numel() for p in m.parameters())/1e6, 1))
+          dp = DataProcessor(hop_size=cfg.audio.hop_size, sample_rate=cfg.audio.sample_rate, phoneset_path="/app/SoulX-Singer/soulxsinger/utils/phoneme/phone_set.json", device="cpu")
+          # Test Mandarin + Cantonese + English lyric alignment to mock ROSVOT notes (zero KeyError!)
+          notes = [(0, 0.2), (60, 0.35), (62, 0.35), (64, 0.45), (65, 0.35), (67, 0.50), (0, 0.25), (67, 0.35), (65, 0.35), (64, 0.45), (62, 0.50)]
+          for lang, lyr in [
+              ("Mandarin", "今天天气真好\n和你一起唱歌"),
+              ("Cantonese", "今日天气真好\n同你一齐唱歌"),
+              ("English", "Hello sweet catgirl\nsinging pure melody"),
+          ]:
+              syls = server_soulx._tokenize_lyrics_to_syllables(lyr)
+              aligned = server_soulx._align_syllables_to_notes(notes, syls, lang, dp.phone2idx, trim_after_last_syllable=True)
+              item = dp.process(dict(aligned), None)
+              print(f"ALIGN_OK[{lang}] syls={aligned['aligned_syllables']}/{len(syls)} frames={item['mel2note'].shape[1]} phs={aligned['phoneme'][:60]}")
+          PY
+          docker run -d --name soulx2-test -p 9000:9000 ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v2
+          sleep 4
+          curl -fsS http://127.0.0.1:9000/health
+          echo ""
+          docker rm -f soulx2-test
+      - name: Push verified soulx-v2
+        run: docker push ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v2

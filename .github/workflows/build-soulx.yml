@@ -1,11 +1,6 @@
-name: Build & Self-Test SoulX-Singer-SVC Image (soulx-v1)
+name: Build & Self-Test SoulX-Singer-SVC Image (soulx-v1 - manual only)
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - "server_soulx.py"
-      - "Dockerfile.soulx"
-      - ".github/workflows/build-soulx.yml"
 permissions:
   contents: read
   packages: write
