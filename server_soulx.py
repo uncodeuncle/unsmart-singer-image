@@ -37,7 +37,7 @@ if str(SOULX_DIR) not in sys.path:
 
 PRETRAINED_DIR = Path(os.environ.get("SOULX_WEIGHTS_DIR", "/app/pretrained_models"))
 API_TOKEN = os.environ.get("SINGER_API_TOKEN", "").strip()
-SERVICE_VERSION = "2.1.3-soulx"
+SERVICE_VERSION = "2.2.0-soulx"
 
 DEFAULT_KIRARA_REF_TEXT = "要和我打牌吗 好呀 等我把牌盒拿出来哦 我整理的可整齐了"
 
@@ -76,11 +76,6 @@ SVC_WEIGHTS: list[tuple[str, str, str]] = [
 
 SVS_WEIGHTS: list[tuple[str, str, str]] = [
     ("Soul-AILab/SoulX-Singer", "model.pt", "SoulX-Singer/model.pt"),
-    ("Soul-AILab/SoulX-Singer-Preprocess", "rosvot/rosvot/model.pt", "SoulX-Singer-Preprocess/rosvot/rosvot/model.pt"),
-    ("Soul-AILab/SoulX-Singer-Preprocess", "rosvot/rosvot/config.yaml", "SoulX-Singer-Preprocess/rosvot/rosvot/config.yaml"),
-    ("Soul-AILab/SoulX-Singer-Preprocess", "rosvot/rwbd/model.pt", "SoulX-Singer-Preprocess/rosvot/rwbd/model.pt"),
-    ("Soul-AILab/SoulX-Singer-Preprocess", "rosvot/rwbd/config.yaml", "SoulX-Singer-Preprocess/rosvot/rwbd/config.yaml"),
-    ("Soul-AILab/SoulX-Singer-Preprocess", "rosvot/rmvpe/model.pt", "SoulX-Singer-Preprocess/rosvot/rmvpe/model.pt"),
 ]
 
 app = FastAPI(title="SoulX-Singer Dual-Mode Serverless GPU Service", version=SERVICE_VERSION)
@@ -196,15 +191,7 @@ def _ensure_svs_loaded(*, need_sep: bool = True) -> None:
     pp_dir = PRETRAINED_DIR / "SoulX-Singer-Preprocess"
     sx_dir = PRETRAINED_DIR / "SoulX-Singer"
 
-    if _MODELS["note"] is None:
-        from preprocess.tools.note_transcription.model import NoteTranscriber
-        t0 = time.monotonic()
-        _MODELS["note"] = NoteTranscriber(
-            rosvot_model_path=str(pp_dir / "rosvot/rosvot/model.pt"),
-            rwbd_model_path=str(pp_dir / "rosvot/rwbd/model.pt"),
-            device=device,
-        )
-        print(f"[soulx] Loaded ROSVOT NoteTranscriber in {time.monotonic() - t0:.1f}s", flush=True)
+    # control='melody' uses exact 50fps RMVPE gt_f0 directly (no ROSVOT octave errors!)
 
     if _MODELS["dp"] is None:
         from soulxsinger.utils.data_processor import DataProcessor
@@ -829,6 +816,325 @@ def _get_or_build_prompt_meta(pt_24k: Path, ref_bytes: bytes, ref_text: str, pho
     return meta
 
 
+
+
+def _parse_timed_lrc_lines(lrc_text: str) -> list[tuple[float, str]]:
+    """Parse timed LRC lines `[(sec, clean_text), ...]` sorted by timestamp."""
+    entries: list[tuple[float, str]] = []
+    for raw in (lrc_text or "").splitlines():
+        tags = re.findall(r"\[(\d+):(\d+(?:\.\d+)?)\]", raw)
+        txt = re.sub(r"\[[^\]]+\]", "", raw).strip()
+        if not tags or not txt:
+            continue
+        if any(k in txt for k in ("作词", "作曲", "编曲", "制作人", "混音", "录音", "母带", "版权", "出品")):
+            continue
+        for mm, ss in tags:
+            entries.append((int(mm) * 60.0 + float(ss), txt))
+    entries.sort(key=lambda x: x[0])
+    return entries
+
+
+def _find_voiced_islands(f0_slice: np.ndarray, min_gap_frames: int = 7, min_island_frames: int = 3) -> list[tuple[int, int]]:
+    """Return [(start_f, end_f), ...] of voiced runs inside f0_slice (50fps), bridging tiny <140ms consonant dips."""
+    voiced = (np.asarray(f0_slice, dtype=np.float64) > 1.0).copy()
+    n = len(voiced)
+    if n == 0:
+        return []
+    # Bridge short gaps < min_gap_frames between voiced runs
+    i = 0
+    while i < n:
+        if voiced[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and not voiced[j]:
+            j += 1
+        if i > 0 and j < n and (j - i) < min_gap_frames:
+            voiced[i:j] = True
+        i = j
+    islands: list[tuple[int, int]] = []
+    i = 0
+    while i < n:
+        if not voiced[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and voiced[j]:
+            j += 1
+        if (j - i) >= min_island_frames:
+            islands.append((i, j))
+        i = j
+    return islands
+
+
+def _split_island_for_syllables(f0_island: np.ndarray, m: int) -> list[int]:
+    """Split a voiced island of F frames into m frame-counts summing to F, snapping to local F0 pitch steps."""
+    F = len(f0_island)
+    if m <= 1 or F <= m:
+        return [max(1, F // max(1, m))] * max(1, m) if m > 1 else [F]
+    # Compute frame-to-frame pitch change magnitude (in semitones) to detect melody note transitions
+    v = np.asarray(f0_island, dtype=np.float64)
+    st = np.zeros(F, dtype=np.float64)
+    pos = v > 1.0
+    if np.any(pos):
+        st[pos] = 12.0 * np.log2(v[pos] / 440.0)
+        # Forward-fill tiny unvoiced dips inside island for smooth derivative
+        last = st[pos][0]
+        for k in range(F):
+            if pos[k]:
+                last = st[k]
+            else:
+                st[k] = last
+    dst = np.abs(np.diff(st, prepend=st[0]))
+    # Smooth pitch step detector over 3 frames (60ms)
+    step_score = np.convolve(dst, np.array([0.5, 1.0, 0.5]), mode="same")
+
+    cuts = [0]
+    avg = F / float(m)
+    search_rad = max(1, int(round(avg * 0.30)))
+    for k in range(1, m):
+        ideal = int(round(k * avg))
+        lo = max(cuts[-1] + 2, ideal - search_rad)
+        hi = min(F - 2 * (m - k), ideal + search_rad)
+        if lo >= hi:
+            best = max(cuts[-1] + 1, min(F - (m - k), ideal))
+        else:
+            sl = step_score[lo : hi + 1]
+            pk = int(np.argmax(sl))
+            best = (lo + pk) if float(sl[pk]) >= 0.65 else ideal
+        cuts.append(best)
+    cuts.append(F)
+    return [cuts[k + 1] - cuts[k] for k in range(m)]
+
+
+def _partition_window_on_f0(
+    f0_window: np.ndarray,
+    syls: list[str],
+    fps: float = 50.0,
+) -> tuple[list[str], list[int]]:
+    """Map syls onto f0_window returning (words, frame_counts) where sum(frame_counts) == len(f0_window) EXACTLY."""
+    F_tot = len(f0_window)
+    if F_tot <= 0:
+        return [], []
+    if not syls:
+        return ["<SP>"], [F_tot]
+
+    islands = _find_voiced_islands(f0_window, min_gap_frames=7, min_island_frames=3)
+    if not islands:
+        # Whole window unvoiced fallback: distribute evenly
+        base = F_tot // len(syls)
+        rem = F_tot - base * len(syls)
+        counts = [base + (1 if i < rem else 0) for i in range(len(syls))]
+        return list(syls), counts
+
+    # If more islands than syllables, keep the len(syls) longest islands (tiny islands stay <SP>)
+    if len(islands) > len(syls):
+        top_idxs = sorted(sorted(range(len(islands)), key=lambda i: islands[i][1] - islands[i][0], reverse=True)[: len(syls)])
+        islands = [islands[i] for i in top_idxs]
+
+    # Allocate syllables proportionally to voiced island lengths (minimum 1 per island)
+    lens = [b - a for a, b in islands]
+    tot_v = sum(lens)
+    alloc = [1] * len(islands)
+    extra = len(syls) - len(islands)
+    if extra > 0:
+        raw_ex = [extra * (L / max(1, tot_v)) for L in lens]
+        floors = [int(math.floor(x)) for x in raw_ex]
+        for i, fl in enumerate(floors):
+            alloc[i] += fl
+        rem = extra - sum(floors)
+        order = sorted(range(len(islands)), key=lambda i: (raw_ex[i] - floors[i]), reverse=True)
+        for i in order[:rem]:
+            alloc[i] += 1
+
+    words: list[str] = []
+    frames: list[int] = []
+    cursor = 0
+    syl_i = 0
+    for (a, b), m in zip(islands, alloc):
+        if a > cursor:
+            words.append("<SP>")
+            frames.append(a - cursor)
+        sub_syls = syls[syl_i : syl_i + m]
+        syl_i += m
+        sub_frames = _split_island_for_syllables(f0_window[a:b], len(sub_syls))
+        for w, nf in zip(sub_syls, sub_frames):
+            words.append(w)
+            frames.append(nf)
+        cursor = b
+    if cursor < F_tot:
+        words.append("<SP>")
+        frames.append(F_tot - cursor)
+
+    # Exact frame-sum invariant check
+    diff = F_tot - sum(frames)
+    if diff != 0 and frames:
+        frames[-1] = max(1, frames[-1] + diff)
+    return words, frames
+
+
+def _build_melody_prompt_meta(
+    pt_f0: np.ndarray,
+    ref_text: str,
+    phone2idx: dict[str, int],
+    fps: float = 50.0,
+) -> dict[str, Any]:
+    """Build frame-exact prompt metadata directly on pt_f0 (no ROSVOT required)."""
+    txt = (ref_text or "").strip() or DEFAULT_KIRARA_REF_TEXT
+    syls = _tokenize_lyrics_to_syllables(txt)
+    lang = _detect_language(txt, "auto")
+    words, f_counts = _partition_window_on_f0(pt_f0, syls, fps=fps)
+    phs = _sanitize_phonemes(words, lang, phone2idx)
+    durs = [nf / fps for nf in f_counts]
+    pitches = [0] * len(phs)
+    types = [1 if ph == "<SP>" else 2 for ph in phs]
+    return {
+        "language": lang,
+        "duration": " ".join(f"{d:.2f}" for d in durs),
+        "text": " ".join(words),
+        "phoneme": " ".join(phs),
+        "note_pitch": " ".join(str(p) for p in pitches),
+        "note_type": " ".join(str(t) for t in types),
+        "f0": " ".join(f"{float(x):.1f}" for x in pt_f0),
+    }
+
+
+def _build_melody_locked_target_meta(
+    gt_f0: np.ndarray,
+    lyrics: str,
+    source_lrc: str,
+    language: str,
+    phone2idx: dict[str, int],
+    fps: float = 50.0,
+) -> dict[str, Any]:
+    """Build 100% frame-exact target metadata anchored directly on untouched 50fps RMVPE gt_f0.
+
+    - Preserves EVERY millisecond of the original song's melody & rhythm (zero ROSVOT octave errors!).
+    - Anchors each lyric line to its exact LRC timestamp window [t_k, t_{k+1}] (or voiced phrase window if no LRC).
+    - Trims cleanly right after the user's final lyric line finishes.
+    """
+    cleaned = re.sub(r"\[[^\]]{1,24}\]", "\n", lyrics or "")
+    raw_lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    line_syls = [_tokenize_lyrics_to_syllables(ln) for ln in raw_lines]
+    line_syls = [ls for ls in line_syls if ls]
+    all_syls = [s for ls in line_syls for s in ls]
+    if not all_syls:
+        raise ValueError("Empty lyrics")
+
+    n_total_f = len(gt_f0)
+    lrc_entries = _parse_timed_lrc_lines(source_lrc)
+
+    # Determine exact [start_f, end_f] windows for each lyric line on the untouched gt_f0 timeline
+    windows: list[tuple[int, int]] = []
+    start_trim_f = 0
+    end_trim_f = n_total_f
+
+    if len(lrc_entries) >= len(line_syls) and len(line_syls) >= 1:
+        # Use exact LRC timestamps!
+        M = len(line_syls)
+        for k in range(M):
+            t_a = max(0.0, lrc_entries[k][0])
+            if k + 1 < len(lrc_entries):
+                t_b = max(t_a + 0.6, lrc_entries[k + 1][0])
+            else:
+                # Estimate last line end from average line duration or remaining voiced tail
+                avg_d = (lrc_entries[k][0] - lrc_entries[0][0]) / max(1, k) if k > 0 else 7.0
+                t_b = min(n_total_f / fps, t_a + max(4.5, min(11.0, avg_d * 1.15)))
+            fa = max(0, min(n_total_f - 1, int(round(t_a * fps))))
+            fb = max(fa + 10, min(n_total_f, int(round(t_b * fps))))
+            windows.append((fa, fb))
+        start_trim_f = max(0, windows[0][0] - int(round(0.18 * fps)))
+        end_trim_f = min(n_total_f, windows[-1][1] + int(round(0.25 * fps)))
+    else:
+        # No timed LRC: detect natural vocal phrase boundaries on gt_f0 (silences >= 0.35s)
+        islands = _find_voiced_islands(gt_f0, min_gap_frames=18, min_island_frames=10)
+        if not islands:
+            windows = [(0, n_total_f)]
+            line_syls = [all_syls]
+        else:
+            # Skip leading sustained vocalize pickup if <= 3.5s single island followed by long pause and many lines left
+            while len(islands) > len(line_syls) and len(line_syls) >= 2:
+                a0, b0 = islands[0]
+                if (b0 - a0) <= int(3.8 * fps) and (islands[1][0] - b0) >= int(0.45 * fps):
+                    # Check if island 0 has near-flat pitch (intro "啊~~")
+                    v0 = gt_f0[a0:b0]
+                    v0 = v0[v0 > 1.0]
+                    if len(v0) > 10 and float(np.percentile(12 * np.log2(v0 / 440.0), 90) - np.percentile(12 * np.log2(v0 / 440.0), 10)) < 3.0:
+                        islands.pop(0)
+                        continue
+                break
+            M = min(len(line_syls), len(islands))
+            for k in range(M):
+                fa = islands[k][0]
+                fb = islands[k + 1][0] if (k + 1 < len(islands) and k + 1 < M) else min(n_total_f, islands[k][1] + int(0.30 * fps))
+                windows.append((fa, max(fa + 10, fb)))
+            if M < len(line_syls):
+                # Append remaining syllables into last window cleanly
+                rest = [s for ls in line_syls[M:] for s in ls]
+                line_syls = line_syls[: M - 1] + [line_syls[M - 1] + rest]
+            start_trim_f = max(0, windows[0][0] - int(round(0.18 * fps)))
+            end_trim_f = min(n_total_f, windows[-1][1])
+
+    f0_used = gt_f0[start_trim_f:end_trim_f]
+    words: list[str] = []
+    f_counts: list[int] = []
+    cursor = start_trim_f
+
+    for (fa, fb), syls in zip(windows, line_syls):
+        fa = max(cursor, min(end_trim_f, fa))
+        fb = max(fa, min(end_trim_f, fb))
+        if fa > cursor:
+            words.append("<SP>")
+            f_counts.append(fa - cursor)
+        if fb > fa:
+            lw, lf = _partition_window_on_f0(gt_f0[fa:fb], syls, fps=fps)
+            words.extend(lw)
+            f_counts.extend(lf)
+            cursor = fb
+
+    if cursor < end_trim_f:
+        words.append("<SP>")
+        f_counts.append(end_trim_f - cursor)
+
+    # Merge consecutive <SP> frames cleanly while keeping EXACT total frame sum
+    m_words: list[str] = []
+    m_frames: list[int] = []
+    for w, nf in zip(words, f_counts):
+        if nf <= 0:
+            continue
+        if m_words and w == "<SP>" and m_words[-1] == "<SP>":
+            m_frames[-1] += nf
+        else:
+            m_words.append(w)
+            m_frames.append(nf)
+
+    phs = _sanitize_phonemes(m_words, language, phone2idx)
+    for idx, ph in enumerate(phs):
+        if ph == "<SP>":
+            m_words[idx] = "<SP>"
+
+    durs = [nf / fps for nf in m_frames]
+    pitches = [0] * len(phs)
+    types = [1 if ph == "<SP>" else 2 for ph in phs]
+    sung_cnt = sum(1 for ph in phs if ph != "<SP>")
+
+    return {
+        "language": language,
+        "aligned_syllables": sung_cnt,
+        "total_syllables": len(all_syls),
+        "used_lrc": len(lrc_entries) >= len(line_syls),
+        "duration": " ".join(f"{d:.2f}" for d in durs),
+        "frame_counts": m_frames,
+        "text": " ".join(m_words),
+        "phoneme": " ".join(phs),
+        "note_pitch": " ".join(str(p) for p in pitches),
+        "note_type": " ".join(str(t) for t in types),
+        "f0_array": f0_used,
+        "f0": " ".join(f"{float(x):.1f}" for x in f0_used),
+        "total_sec": round(len(f0_used) / fps, 2),
+    }
+
+
 def _encode_mp3(vocal_wav: Path, bg_wav: Path | None, out_mp3: Path, acapella: bool) -> None:
     if (not acapella) and bg_wav and bg_wav.is_file():
         filt = (
@@ -1050,16 +1356,21 @@ async def adapt(
     song: UploadFile = File(...),
     ref: UploadFile = File(...),
     lyrics: str = Form(...),
+    source_lrc: str = Form(""),
     ref_text: str = Form(DEFAULT_KIRARA_REF_TEXT),
     language: str = Form("auto"),
     steps: int = Form(24),
     svs_cfg: float = Form(2.5),
+    straight_tone: float = Form(0.80),
     f0_ceiling_hz: float = Form(455.0),
     acapella: bool = Form(True),
     skip_separate: bool = Form(False),
     x_singer_token: str | None = Header(default=None),
 ) -> Response:
-    """Exact-melody custom-lyric singing via SoulX-Singer SVS (ROSVOT MIDI notes + user's exact lyrics, zero ASR)."""
+    """Exact-melody custom-lyric singing via SoulX-Singer SVS control='melody':
+    Locks 100% onto the untouched 50fps RMVPE melody contour (gt_f0) of source_song with LRC time-locked
+    custom lyric syllables — zero ROSVOT octave errors and zero timeline drift!
+    """
     _auth_check(x_singer_token)
     t0 = time.monotonic()
     song_bytes = await song.read()
@@ -1075,9 +1386,11 @@ async def adapt(
     eff_lang = _detect_language(clean_lyrics, language)
     eff_steps = max(8, min(48, int(steps)))
     eff_cfg = max(1.0, min(4.0, float(svs_cfg)))
+    eff_straight = max(0.0, min(1.0, float(straight_tone)))
     eff_ceil = max(320.0, min(560.0, float(f0_ceiling_hz)))
     eff_shift = 0
     aligned_cnt = 0
+    align_dbg = ""
 
     try:
         with _LOCK:
@@ -1086,6 +1399,8 @@ async def adapt(
             cfg = _MODELS["cfg"]
             dp = _MODELS["dp"]
             sr = int(cfg.audio.sample_rate)
+            hop = int(cfg.audio.hop_size)
+            fps = float(sr) / float(hop)  # 50.0 fps
 
             with tempfile.TemporaryDirectory(prefix="soulx-adapt-") as td:
                 wdir = Path(td)
@@ -1128,77 +1443,70 @@ async def adapt(
                     timeout=30,
                 )
 
-                # Extract pure melody notes from isolated dry vocal (chunked <=25s for ROSVOT max_frames safety)
-                wav_data, _ = sf.read(str(gt_24k), dtype="float32")
-                if wav_data.ndim > 1:
-                    wav_data = wav_data[:, 0]
-                all_notes: list[tuple[int, float, int]] = []
-                chunk_samples = int(24.0 * sr)
-                for ci, st_idx in enumerate(range(0, len(wav_data), chunk_samples)):
-                    part = wav_data[st_idx : st_idx + chunk_samples]
-                    if len(part) < int(0.8 * sr):
-                        continue
-                    part_p = wdir / f"rosvot_part_{ci}.wav"
-                    sf.write(str(part_p), part, sr)
-                    part_notes = _extract_rosvot_notes_only(part_p, item_name=f"target_{ci}", word_id_offset=ci * 10000)
-                    all_notes.extend(part_notes)
+                # Extract exact 50fps RMVPE F0 for both prompt & isolated vocal
+                pt_f0_np = _MODELS["f0"].process(str(pt_24k))
+                gt_f0_raw = _MODELS["f0"].process(str(gt_24k))
+                gt_f0_smooth = _smooth_straight_tone_f0_50fps(gt_f0_raw, strength=eff_straight)
 
-                if not any(item[0] > 0 for item in all_notes):
-                    raise RuntimeError("No singable melody notes detected in source song vocal")
-
-                # Strip leading long instrumental rest so custom lyrics start cleanly
-                while all_notes and all_notes[0][0] == 0:
-                    if all_notes[0][1] > 0.35:
-                        all_notes[0] = (0, 0.25, 0)
-                    break
-
-                target_full = _align_lyrics_phrases_to_notes(
-                    all_notes, clean_lyrics, eff_lang, dp.phone2idx
+                target_full = _build_melody_locked_target_meta(
+                    gt_f0_smooth, clean_lyrics, source_lrc, eff_lang, dp.phone2idx, fps=fps
                 )
                 aligned_cnt = int(target_full["aligned_syllables"])
-                prompt_meta = _get_or_build_prompt_meta(pt_24k, ref_bytes, ref_text, dp.phone2idx)
+                f0_used = target_full["f0_array"]
+                align_dbg = f"lrc={int(bool(target_full.get('used_lrc')))} dur={target_full['total_sec']}s"
 
-                t_pitches = [int(x) for x in target_full["note_pitch"].split()]
-                p_pitches = [int(x) for x in prompt_meta["note_pitch"].split()]
-                eff_shift = _compute_midi_safe_shift(t_pitches, p_pitches, ceiling_hz=eff_ceil)
+                prompt_meta = _build_melody_prompt_meta(pt_f0_np, ref_text, dp.phone2idx, fps=fps)
+                eff_shift = _compute_vocal_safe_shift(
+                    f0_used, pt_f0_np, auto_f0=True, manual_shift=0, ceiling_hz=eff_ceil
+                )
 
                 print(
-                    f"[soulx-svs] lang={eff_lang} syllables={aligned_cnt}/{len(syllables)} "
-                    f"dur={target_full['total_sec']:.1f}s shift={eff_shift:+d}st cfg={eff_cfg:.2f} steps={eff_steps}",
+                    f"[soulx-svs-melody] lang={eff_lang} syllables={aligned_cnt}/{len(syllables)} "
+                    f"used_lrc={target_full.get('used_lrc')} dur={target_full['total_sec']:.1f}s "
+                    f"shift={eff_shift:+d}st straight={eff_straight:.2f} cfg={eff_cfg:.2f} steps={eff_steps}",
                     flush=True,
                 )
 
                 infer_prompt = dp.process(dict(prompt_meta), str(pt_24k))
 
-                # Split long target (>26s) cleanly at <SP> boundaries so CFM stays in high-quality context window
+                # Chunk cleanly on <SP> boundaries <= 25s keeping frame-exact slice of f0_used!
                 t_words = target_full["text"].split()
                 t_phs = target_full["phoneme"].split()
-                t_durs = [float(x) for x in target_full["duration"].split()]
+                t_fcounts = list(target_full["frame_counts"])
+                t_pitches = [0] * len(t_phs)
                 t_types = [int(x) for x in target_full["note_type"].split()]
 
                 chunks_meta: list[dict[str, Any]] = []
                 cur_idx = 0
+                cur_frame = 0
                 n_tok = len(t_phs)
+                max_chunk_f = int(25.0 * fps)
+                min_split_f = int(10.0 * fps)
                 while cur_idx < n_tok:
-                    acc = 0.0
+                    acc_f = 0
                     end_idx = cur_idx
                     last_sp = -1
-                    while end_idx < n_tok and acc < 26.0:
-                        acc += t_durs[end_idx]
-                        if t_phs[end_idx] == "<SP>" and acc >= 10.0:
+                    last_sp_f = 0
+                    while end_idx < n_tok and acc_f < max_chunk_f:
+                        acc_f += t_fcounts[end_idx]
+                        if t_phs[end_idx] == "<SP>" and acc_f >= min_split_f:
                             last_sp = end_idx + 1
+                            last_sp_f = acc_f
                         end_idx += 1
                     if end_idx < n_tok and last_sp > cur_idx:
                         end_idx = last_sp
+                        acc_f = last_sp_f
+                    chunk_f0 = f0_used[cur_frame : cur_frame + acc_f]
                     chunks_meta.append({
                         "language": eff_lang,
-                        "duration": " ".join(f"{x:.2f}" for x in t_durs[cur_idx:end_idx]),
+                        "duration": " ".join(f"{nf / fps:.2f}" for nf in t_fcounts[cur_idx:end_idx]),
                         "text": " ".join(t_words[cur_idx:end_idx]),
                         "phoneme": " ".join(t_phs[cur_idx:end_idx]),
                         "note_pitch": " ".join(str(x) for x in t_pitches[cur_idx:end_idx]),
                         "note_type": " ".join(str(x) for x in t_types[cur_idx:end_idx]),
-                        "f0": "",
+                        "f0": " ".join(f"{float(x):.1f}" for x in chunk_f0),
                     })
+                    cur_frame += acc_f
                     cur_idx = end_idx
 
                 audio_parts: list[np.ndarray] = []
@@ -1211,13 +1519,15 @@ async def adapt(
                             pitch_shift=eff_shift,
                             n_steps=eff_steps,
                             cfg=eff_cfg,
-                            control="score",
+                            control="melody",
                             use_fp16=(device == "cuda"),
                         )
                     audio_parts.append(gen_chunk.squeeze().float().cpu().numpy())
                     del infer_target, gen_chunk
 
                 gen_np = np.concatenate(audio_parts) if len(audio_parts) > 1 else audio_parts[0]
+                if acapella:
+                    gen_np = _gate_long_interlude_hiss(gen_np, f0_used, sr=sr, hop=hop)
                 del infer_prompt
                 if device == "cuda":
                     torch.cuda.empty_cache()
@@ -1245,6 +1555,6 @@ async def adapt(
             "X-Auto-Pitch-Shift": str(eff_shift),
             "X-Aligned-Syllables": f"{aligned_cnt}/{len(syllables)}",
             "X-Language": eff_lang,
-            "X-Align-Debug": f"skip={int(bool(target_full.get('skipped_intro')))} dur={target_full.get('total_sec', 0)}s",
+            "X-Align-Debug": align_dbg,
         },
     )

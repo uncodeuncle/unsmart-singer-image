@@ -1,0 +1,3 @@
+FROM ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v5
+
+COPY server_soulx.py /app/server_soulx.py

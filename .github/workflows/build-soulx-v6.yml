@@ -1,0 +1,62 @@
+name: Build & Self-Test SoulX-Singer Dual-Mode Image (soulx-v6 Melody-Lock)
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "server_soulx.py"
+      - "Dockerfile.soulx-v6"
+      - ".github/workflows/build-soulx-v6.yml"
+permissions:
+  contents: read
+  packages: write
+jobs:
+  build-soulx-v6:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/share/swift
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build soulx-v6 overlay from soulx-v5
+        run: docker build -f Dockerfile.soulx-v6 -t ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v6 .
+      - name: Verify control=melody frame-exact F0 + LRC alignment & /health
+        run: |
+          docker run --rm ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v6 python - << 'PY'
+          import sys, numpy as np
+          sys.path.insert(0, "/app/SoulX-Singer")
+          import server_soulx
+          from soulxsinger.utils.data_processor import DataProcessor
+          from soulxsinger.utils.file_utils import load_config
+          cfg = load_config("/app/SoulX-Singer/soulxsinger/config/soulxsinger.yaml")
+          dp = DataProcessor(hop_size=cfg.audio.hop_size, sample_rate=cfg.audio.sample_rate, phoneset_path="/app/SoulX-Singer/soulxsinger/utils/phoneme/phone_set.json", device="cpu")
+          # Simulate 30s 50fps gt_f0 matching qingtian LRC timestamps
+          f0 = np.zeros(1500, dtype=np.float32)
+          for a, b, hz in [
+              (18, 120, 260.0), (130, 285, 310.0),    # Line 1: 0.36..5.70s
+              (295, 370, 330.0), (385, 460, 310.0), (475, 695, 290.0),  # Line 2: 5.90..13.90s
+              (716, 840, 390.0), (855, 1020, 370.0),  # Line 3: 14.32..20.40s
+              (1044, 1210, 350.0), (1225, 1410, 390.0),  # Line 4: 20.88..28.20s
+          ]:
+              f0[a:b] = hz
+          src_lrc = "[00:00.35]刮风这天我试过握着你手\n[00:05.89]但偏偏雨渐渐大到我看你不见\n[00:14.32]还要多久我才能在你身边\n[00:20.88]等到放晴的那天也许我会比较好一点\n[00:28.50]从前从前有个人爱你很久"
+          lyrics = "周末这天 我陪着主人吃面\n可偏偏 汤太烫 辣到我眼泪直转\n还要多久 才肯给我加个蛋\n等到吃完这碗面 也许我会跑得快一点"
+          meta = server_soulx._build_melody_locked_target_meta(f0, lyrics, src_lrc, "Mandarin", dp.phone2idx)
+          item = dp.process(dict(meta), None)
+          f0_len = len(meta["f0"].split())
+          dur_sum = sum(float(x) for x in meta["duration"].split())
+          print(f"MELODY_LOCK_OK syls={meta['aligned_syllables']}/{meta['total_syllables']} dur_sum={dur_sum:.2f}s f0_frames={f0_len} ({f0_len/50:.2f}s) mel2note={item['mel2note'].shape[1]}")
+          assert meta["aligned_syllables"] == 51
+          assert abs(dur_sum - f0_len / 50.0) < 0.25, f"Timeline drift! dur={dur_sum} vs f0={f0_len/50.0}"
+          assert 27.5 <= dur_sum <= 29.5, f"Expected exact 28.5s 4-line chorus, got {dur_sum}"
+          PY
+          docker run -d --name soulx6-test -p 9000:9000 ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v6
+          sleep 4
+          curl -fsS http://127.0.0.1:9000/health
+          echo ""
+          docker rm -f soulx6-test
+      - name: Push verified soulx-v6
+        run: docker push ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v6
