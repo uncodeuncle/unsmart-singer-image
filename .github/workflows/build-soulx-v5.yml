@@ -1,0 +1,56 @@
+name: Build & Self-Test SoulX-Singer Dual-Mode Image (soulx-v5)
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "server_soulx.py"
+      - "Dockerfile.soulx-v5"
+      - ".github/workflows/build-soulx-v5.yml"
+permissions:
+  contents: read
+  packages: write
+jobs:
+  build-soulx-v5:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/share/swift
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build soulx-v5 overlay from soulx-v4
+        run: docker build -f Dockerfile.soulx-v5 -t ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v5 .
+      - name: Verify 1-note-per-syllable tempo lock (zero fake RWBD slur stretch) + /health
+        run: |
+          docker run --rm ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v5 python - << 'PY'
+          import sys
+          sys.path.insert(0, "/app/SoulX-Singer")
+          import server_soulx
+          from soulxsinger.utils.data_processor import DataProcessor
+          from soulxsinger.utils.file_utils import load_config
+          cfg = load_config("/app/SoulX-Singer/soulxsinger/config/soulxsinger.yaml")
+          dp = DataProcessor(hop_size=cfg.audio.hop_size, sample_rate=cfg.audio.sample_rate, phoneset_path="/app/SoulX-Singer/soulxsinger/utils/phoneme/phone_set.json", device="cpu")
+          # Simulate ROSVOT outputting 51 real melody notes with sparse RWBD word_ids (1,1,1,1...) that previously caused 2.5x slow stretching!
+          pitches = [60, 62, 0] + [64]*4 + [0] + [65]*7 + [0] + [67]*3 + [0] + [65]*3 + [0] + [64]*7 + [0] + [62]*4 + [0] + [64]*7 + [0] + [65]*7 + [0] + [67]*9 + [0]
+          durs    = [1.9, 1.7, 0.55] + [0.35]*4 + [0.18] + [0.38]*7 + [0.45] + [0.35]*3 + [0.22] + [0.35]*3 + [0.22] + [0.38]*7 + [0.50] + [0.38]*4 + [0.18] + [0.40]*7 + [0.45] + [0.36]*7 + [0.20] + [0.38]*9 + [0.45]
+          bad_n2w = [1, 1, 0] + [2]*11 + [0] + [3]*13 + [0] + [4]*11 + [0] + [5]*16 + [0]
+          cleaned = server_soulx._clean_rosvot_notes(pitches, durs, bad_n2w)
+          lyrics = "周末这天 我陪着主人吃面\n可偏偏 汤太烫 辣到我眼泪直转\n还要多久 才肯给我加个蛋\n等到吃完这碗面 也许我会跑得快一点"
+          res = server_soulx._align_lyrics_phrases_to_notes(cleaned, lyrics, "Mandarin", dp.phone2idx)
+          item = dp.process(dict(res), None)
+          print("TEMPO_LOCK_OK:", res["aligned_syllables"], "/", res["total_syllables"], "dur=", res["total_sec"], "skipped_intro=", res.get("skipped_intro"))
+          assert res["skipped_intro"] is True
+          assert res["aligned_syllables"] == 51
+          assert 18.0 <= res["total_sec"] <= 28.0, f"Unexpected stretched duration: {res['total_sec']}"
+          assert "3" not in res["note_type"].split(), "Should not stretch across fake RWBD slurs!"
+          PY
+          docker run -d --name soulx5-test -p 9000:9000 ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v5
+          sleep 4
+          curl -fsS http://127.0.0.1:9000/health
+          echo ""
+          docker rm -f soulx5-test
+      - name: Push verified soulx-v5
+        run: docker push ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v5

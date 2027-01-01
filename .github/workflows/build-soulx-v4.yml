@@ -1,11 +1,6 @@
-name: Build & Self-Test SoulX-Singer Dual-Mode Image (soulx-v4)
+name: Build & Self-Test SoulX-Singer Dual-Mode Image (soulx-v4 - manual only)
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - "server_soulx.py"
-      - "Dockerfile.soulx-v4"
-      - ".github/workflows/build-soulx-v4.yml"
 permissions:
   contents: read
   packages: write

@@ -37,7 +37,7 @@ if str(SOULX_DIR) not in sys.path:
 
 PRETRAINED_DIR = Path(os.environ.get("SOULX_WEIGHTS_DIR", "/app/pretrained_models"))
 API_TOKEN = os.environ.get("SINGER_API_TOKEN", "").strip()
-SERVICE_VERSION = "2.1.2-soulx"
+SERVICE_VERSION = "2.1.3-soulx"
 
 DEFAULT_KIRARA_REF_TEXT = "要和我打牌吗 好呀 等我把牌盒拿出来哦 我整理的可整齐了"
 
@@ -385,7 +385,7 @@ def _compute_midi_safe_shift(
     ref_med = float(np.median(pp))
     ref_p92 = float(np.percentile(pp, 92))
     ceil_midi = 69.0 + 12.0 * math.log2(max(220.0, float(ceiling_hz)) / 440.0)
-    target_med = min(64.5, ref_med)  # match Kirara's sweet bright singing register (~330Hz)
+    target_med = min(63.8, ref_med - 0.5)  # sweet Kirara singing register (~320Hz, +3st on male ballads)
     eff_ceil = min(ceil_midi, ref_p92 - 1.5 if ref_p92 > 57.0 else ceil_midi)
     desired = target_med - src_med
     max_safe = eff_ceil - src_p92
@@ -461,7 +461,9 @@ def _clean_rosvot_notes(
     """Return clean (pitch, dur, word_id) tuples preserving RWBD slur groupings and merging micro-blips."""
     if not pitches or not durs:
         return []
-    use_n2w = isinstance(note2words, list) and len(note2words) == len(pitches)
+    # RWBD predicts sparse phrase chunks on pop vocals (merging 2-5 syllables into slow slurs);
+    # treat each cleaned ROSVOT musical note onset as 1 syllable slot to lock exact original tempo.
+    use_n2w = False
     raw: list[tuple[int, float, int]] = []
     auto_wid = 0
     for idx, (p, d) in enumerate(zip(pitches, durs)):
@@ -733,7 +735,7 @@ def _align_lyrics_phrases_to_notes(
                 break
 
         # Align this locked line-block onto cur_notes cleanly (sustain final syllable if phrase has 1-2 extra tail notes)
-        sub_trim = _count_sung_slots(cur_notes) > len(cur_syls) + 2
+        sub_trim = True
         sub = _align_syllables_to_notes(
             cur_notes,
             cur_syls,
@@ -1243,5 +1245,6 @@ async def adapt(
             "X-Auto-Pitch-Shift": str(eff_shift),
             "X-Aligned-Syllables": f"{aligned_cnt}/{len(syllables)}",
             "X-Language": eff_lang,
+            "X-Align-Debug": f"skip={int(bool(target_full.get('skipped_intro')))} dur={target_full.get('total_sec', 0)}s",
         },
     )
