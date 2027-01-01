@@ -1,0 +1,60 @@
+name: Build & Self-Test SoulX-Singer-SVC Image (soulx-v1)
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "server_soulx.py"
+      - "Dockerfile.soulx"
+      - ".github/workflows/build-soulx.yml"
+permissions:
+  contents: read
+  packages: write
+jobs:
+  build-soulx:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/share/swift
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build SoulX-Singer-SVC lean image
+        run: docker build -f Dockerfile.soulx -t ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v1 .
+      - name: Verify imports, F0 smoothing, Whisper cache, and live /health
+        run: |
+          docker run --rm ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v1 python - << 'PY'
+          import sys, numpy as np
+          sys.path.insert(0, "/app/SoulX-Singer")
+          import server_soulx
+          from preprocess.tools.vocal_separation.model import VocalSeparator
+          from preprocess.tools.f0_extraction import F0Extractor
+          from cli.inference_svc import build_model
+          from soulxsinger.models.soulxsinger_svc import SoulXSingerSVC
+          from soulxsinger.utils.file_utils import load_config
+          from soulxsinger.utils.audio_utils import load_wav
+          cfg = load_config("/app/SoulX-Singer/soulxsinger/config/soulxsinger.yaml")
+          # Instantiate model architecture (CPU) to verify Whisper + Vocos + CFMDecoder + F0 encoder all construct cleanly!
+          m = SoulXSingerSVC(cfg)
+          print("MODEL_ARCH_OK params_M=", round(sum(p.numel() for p in m.parameters())/1e6, 1))
+          # Test 50fps F0 dropout bridging + straight-tone vibrato flattening
+          t = np.arange(150) * 0.02
+          f0 = 220.0 * (2.0 ** ((0.8 * np.sin(2 * np.pi * 6.0 * t)) / 12.0))
+          f0[50:52] = 0.0
+          sm = server_soulx._smooth_straight_tone_f0_50fps(f0, strength=0.85)
+          assert sm[50] > 180.0 and sm[51] > 180.0, "dropout bridge failed"
+          raw_std = float(np.std(12*np.log2(f0[f0>1]/440)))
+          sm_std = float(np.std(12*np.log2(sm[sm>1]/440)))
+          print(f"F0_SMOOTH_OK raw_std={raw_std:.3f}st -> sm_std={sm_std:.3f}st")
+          assert sm_std < raw_std * 0.35
+          PY
+          docker run -d --name soulx-test -p 9000:9000 ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v1
+          sleep 4
+          curl -fsS http://127.0.0.1:9000/health
+          echo ""
+          docker logs --tail 30 soulx-test
+          docker rm -f soulx-test
+      - name: Push verified clean Docker v2s2 soulx-v1
+        run: docker push ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v1
