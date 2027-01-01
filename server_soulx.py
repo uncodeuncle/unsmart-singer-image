@@ -37,7 +37,7 @@ if str(SOULX_DIR) not in sys.path:
 
 PRETRAINED_DIR = Path(os.environ.get("SOULX_WEIGHTS_DIR", "/app/pretrained_models"))
 API_TOKEN = os.environ.get("SINGER_API_TOKEN", "").strip()
-SERVICE_VERSION = "2.3.0-soulx"
+SERVICE_VERSION = "2.3.1-soulx"
 
 DEFAULT_KIRARA_REF_TEXT = "要和我打牌吗 好呀 等我把牌盒拿出来哦 我整理的可整齐了"
 
@@ -1052,16 +1052,18 @@ def _post_process_aligned_spans_to_slots(
     total_frames: int,
     f0_raw: np.ndarray,
     *,
-    sil_tol: int = 5,
+    rms_50fps: np.ndarray | None = None,
+    sil_tol: int = 4,
     min_sp: int = 3,
     min_word_frames: int = 4,
 ) -> tuple[list[int], list[int]]:
     """Convert raw CTC word spans [(s_0, e_0), ...] on [0, total_frames) into exact
     (slot_ids, frame_counts) where slot_id >= 0 is word index and -1 is <SP>:
     1. Extends every sustained vowel cleanly across CTC blank frames up to >= sil_tol unvoiced frames
-       (matching official SoulX _word_dur_post_process).
-    2. Preserves real musical breaths (>= min_sp unvoiced frames) as <SP>.
-    3. Absorbs tiny non-breath unvoiced consonant gaps (< min_sp) into the following word onset.
+       OR low-energy breath/reverb tail (< -17dB below voiced vocal median), preventing phrase-end
+       bleed into original singer's inhale breath/reverb.
+    2. Preserves real musical breaths (>= 80ms unvoiced) as <SP>.
+    3. Absorbs tiny non-breath unvoiced consonant gaps (20-60ms) into the following word onset.
     4. Guarantees sum(frame_counts) == total_frames EXACTLY and every sung word >= min_word_frames.
     """
     K = len(word_spans_f)
@@ -1077,20 +1079,37 @@ def _post_process_aligned_spans_to_slots(
         clamped.append([sa, eb])
         prev_e = eb
 
+    # Compute vocal RMS floor (~ -13.2dB below median voiced singing RMS) to cut reverb/inhale tails cleanly
+    rms_floor = 0.0
+    if rms_50fps is not None and len(rms_50fps) >= min(total_frames, len(f0_raw)):
+        m_len = min(len(rms_50fps), len(f0_raw))
+        v_rms = rms_50fps[:m_len][f0_raw[:m_len] > 1.0]
+        if len(v_rms) >= 10:
+            rms_floor = float(np.median(v_rms)) * 0.22
+
     def _scan_voiced_extension(a: int, b: int) -> int:
-        """Count leading voiced frames inside [a, b) before sil_tol consecutive unvoiced frames."""
+        """Count leading voiced+energetic frames inside [a, b) before silence or reverb/breath tail."""
         if b <= a:
             return 0
         uv_run = 0
+        quiet_run = 0
         idx = a
         limit = min(b, len(f0_raw))
         while idx < limit:
-            if float(f0_raw[idx]) <= 1.0:
+            is_uv = float(f0_raw[idx]) <= 1.0
+            is_quiet = (rms_floor > 0.0 and rms_50fps is not None and idx < len(rms_50fps) and float(rms_50fps[idx]) < rms_floor)
+            if is_uv:
                 uv_run += 1
                 if uv_run >= sil_tol:
                     return max(0, (idx - sil_tol + 1) - a)
             else:
                 uv_run = 0
+            if is_quiet:
+                quiet_run += 1
+                if quiet_run >= 3:
+                    return max(0, (idx - 2) - a)
+            else:
+                quiet_run = 0
             idx += 1
         return max(0, limit - a)
 
@@ -1253,11 +1272,20 @@ def _mms_align_audio_to_words(
                 local_end = min(n_win, max(real_spans[-1][1] + 2, sent_s - 1))
 
         f0_slice = f0_raw[fa : fa + local_end]
+        # Compute 50fps RMS envelope of isolated vocal slice for reverb/breath tail cutoff
+        rms_50 = np.zeros(local_end, dtype=np.float32)
+        for fi in range(local_end):
+            sa_i = fi * hop_in
+            sb_i = min(len(seg_np), sa_i + hop_in)
+            if sb_i > sa_i:
+                chunk = seg_np[sa_i:sb_i]
+                rms_50[fi] = float(np.sqrt(np.mean(chunk * chunk) + 1e-12))
         slot_ids, slot_frames = _post_process_aligned_spans_to_slots(
             real_spans,
             local_end,
             f0_slice,
-            sil_tol=5,
+            rms_50fps=rms_50,
+            sil_tol=4,
             min_sp=3,
             min_word_frames=4,
         )
@@ -1414,22 +1442,30 @@ def _adapt_f0_for_target_consonants(
     phonemes: list[str],
     frame_counts: list[int],
 ) -> np.ndarray:
-    """Adapt leading 20-60ms consonant onset F0 of each custom syllable without moving vowel melody pitch:
+    """Adapt leading 20-60ms consonant onset F0 AND clean <SP> / phrase-end tails without moving vowel melody pitch:
+    - <SP>/<AP> pause slots: strictly zero out residual F0 (eliminates voiced grunts '迎/哼/哈' inside breaths!).
     - Aspirated/fricative initials (ch/sh/p/t/k/q/c/f/s/x/h): 40-60ms unvoiced onset (f0=0)
     - Unaspirated affricates (zh/z/j): 20-40ms unvoiced onset (prevents zh -> voiced 'r')
     - Unaspirated stops (b/d/g): 20ms crisp plosive release
     - Voiced initials (m/n/l/r/w/y/vowels): back-fill up to 80ms of leading unvoiced gap inherited
       from an original singer's voiceless consonant (e.g. '手(sh)' -> '面(m)') so onset is warm and full.
+    - Phrase-final syllables (followed by <SP> or song end, length >= 8 frames): clamp wild glottal-fry/throat-close
+      pitch droop/spike (> 1.5st jump on last 4 frames) back to steady note pitch for silky clean endings!
     """
     out = np.asarray(f0_used, dtype=np.float64).copy()
     n = len(out)
+    n_tok = len(phonemes)
     pos = 0
-    for ph, nf in zip(phonemes, frame_counts):
+    for idx_tok, (ph, nf) in enumerate(zip(phonemes, frame_counts)):
         a = pos
         b = min(n, pos + int(nf))
         pos = b
         L = b - a
-        if L <= 0 or ph in ("<SP>", "<AP>"):
+        if L <= 0:
+            continue
+        if ph in ("<SP>", "<AP>"):
+            # CRITICAL: silence/breath slots must NEVER carry residual voiced F0!
+            out[a:b] = 0.0
             continue
         cls = _classify_phoneme_onset(ph)
         if cls in ("voiceless_asp", "voiceless_aff"):
@@ -1453,7 +1489,81 @@ def _adapt_f0_for_target_consonants(
             if len(voiced_idx) >= 2 and 0 < int(voiced_idx[0]) <= 4:
                 first_v = float(seg[voiced_idx[0]])
                 out[a : a + int(voiced_idx[0])] = first_v
+
+        # Phrase-final pitch-droop / vocal-fry stabilizer (last 4 frames = 80ms before <SP> or song end)
+        is_phrase_end = (idx_tok == n_tok - 1) or (phonemes[idx_tok + 1] in ("<SP>", "<AP>"))
+        if is_phrase_end and L >= 8:
+            tail_n = 4
+            ref_a = max(a + 2, b - 12)
+            ref_b = b - tail_n
+            ref_seg = out[ref_a:ref_b]
+            ref_v = ref_seg[ref_seg > 1.0]
+            if len(ref_v) >= 2:
+                steady_hz = float(np.median(ref_v))
+                for k in range(b - tail_n, b):
+                    v = float(out[k])
+                    if v > 1.0:
+                        diff_st = abs(12.0 * math.log2(v / steady_hz))
+                        if diff_st > 1.5:
+                            out[k] = steady_hz
     return out.astype(np.asarray(f0_used).dtype, copy=False)
+
+
+def _polish_phrase_transitions(
+    audio_24k: np.ndarray,
+    phonemes: list[str],
+    frame_counts: list[int],
+    *,
+    sr: int = 24000,
+    hop: int = 480,
+) -> np.ndarray:
+    """Soften loud synthesized <SP>/<AP> breath grunts between phrases and taper the final note smoothly.
+    - Leaves natural 55ms cosine release after each phrase-final syllable and 35ms clean attack before the next.
+    - Attenuates inter-phrase <SP> pauses (>= 120ms) to -26dB gentle room floor (eliminates loud '哈/哼/迎' gasps!).
+    - Smoothly tapers trailing silence after the song's final syllable over 80ms (zero abrupt cut).
+    """
+    out = np.asarray(audio_24k, dtype=np.float32).copy()
+    n_samp = len(out)
+    if n_samp < sr // 2 or not phonemes:
+        return out
+    n_tok = len(phonemes)
+    floor_gain = 0.05  # -26dB natural quiet room floor (not dead digital zero)
+    pos_f = 0
+    for idx, (ph, nf) in enumerate(zip(phonemes, frame_counts)):
+        a_f = pos_f
+        b_f = pos_f + int(nf)
+        pos_f = b_f
+        if ph not in ("<SP>", "<AP>") or nf < 6:
+            continue
+        sa = min(n_samp, a_f * hop)
+        sb = min(n_samp, b_f * hop)
+        gap_s = sb - sa
+        if gap_s < int(0.11 * sr):
+            continue
+        has_prev = idx > 0 and any(p not in ("<SP>", "<AP>") for p in phonemes[:idx])
+        has_next = (idx + 1 < n_tok) and any(p not in ("<SP>", "<AP>") for p in phonemes[idx + 1 :])
+
+        gain = np.full(gap_s, floor_gain, dtype=np.float32)
+        if not has_prev and has_next:
+            # Leading silence before first word: smooth fade-in into syllable 0
+            f_up = min(int(0.040 * sr), gap_s // 2)
+            if f_up > 1:
+                gain[-f_up:] = floor_gain + (1.0 - floor_gain) * (0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, f_up, dtype=np.float32))))
+        elif has_prev and not has_next:
+            # Trailing silence after final word: silky 80ms natural release taper
+            f_dn = min(int(0.085 * sr), gap_s)
+            if f_dn > 1:
+                gain[:f_dn] = floor_gain + (1.0 - floor_gain) * (0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, f_dn, dtype=np.float32))))
+        elif has_prev and has_next:
+            # Inter-phrase pause (e.g., 面->可, 转->还, 蛋->等): gentle release + quiet pause + crisp next onset
+            f_dn = min(int(0.055 * sr), int(gap_s * 0.42))
+            f_up = min(int(0.035 * sr), int(gap_s * 0.32))
+            if f_dn > 1:
+                gain[:f_dn] = floor_gain + (1.0 - floor_gain) * (0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, f_dn, dtype=np.float32))))
+            if f_up > 1:
+                gain[-f_up:] = floor_gain + (1.0 - floor_gain) * (0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, f_up, dtype=np.float32))))
+        out[sa:sb] *= gain
+    return out
 
 
 def _build_melody_prompt_meta(
@@ -2160,6 +2270,7 @@ async def adapt(
 
                 gen_np = np.concatenate(audio_parts) if len(audio_parts) > 1 else audio_parts[0]
                 if acapella:
+                    gen_np = _polish_phrase_transitions(gen_np, t_phs, t_fcounts, sr=sr, hop=hop)
                     gen_np = _gate_long_interlude_hiss(gen_np, f0_used, sr=sr, hop=hop)
                 del infer_prompt
                 if device == "cuda":

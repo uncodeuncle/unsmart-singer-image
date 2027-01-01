@@ -1,0 +1,72 @@
+name: Build & Self-Test SoulX-Singer Dual-Mode Image (soulx-v8 Clean Phrase Endings)
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "server_soulx.py"
+      - "Dockerfile.soulx-v8"
+      - ".github/workflows/build-soulx-v8.yml"
+permissions:
+  contents: read
+  packages: write
+jobs:
+  build-soulx-v8:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/share/swift
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build soulx-v8 overlay from soulx-v7
+        run: docker build -f Dockerfile.soulx-v8 -t ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v8 .
+      - name: Verify clean phrase endings (<SP> zero F0, RMS tail cutoff, pitch droop clamp, breath softener)
+        run: |
+          docker run --rm ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v8 python - << 'PY'
+          import sys, numpy as np
+          sys.path.insert(0, "/app/SoulX-Singer")
+          import server_soulx
+
+          assert server_soulx.SERVICE_VERSION == "2.3.1-soulx"
+
+          # 1. Verify <SP> residual F0 is strictly zeroed + phrase-end pitch droop is clamped
+          f0 = np.full(36, 320.0, dtype=np.float32)
+          f0[10:12] = 240.0  # Simulate glottal fry / throat-close droop (-5st) on last 2 frames of phrase-final note
+          f0[12:24] = 290.0  # Simulate residual breath/reverb F0 inside <SP>!
+          f0_out = server_soulx._adapt_f0_for_target_consonants(
+              f0, ["zh_mian4", "<SP>", "zh_ke3"], [12, 12, 12]
+          )
+          assert np.all(f0_out[12:24] == 0.0), f"<SP> still had residual F0: {f0_out[12:24]}"
+          assert abs(float(f0_out[10]) - 320.0) < 1.0 and abs(float(f0_out[11]) - 320.0) < 1.0, f"Phrase-end droop not clamped: {f0_out[8:12]}"
+          assert f0_out[24] == 0.0 and f0_out[25] == 0.0 and f0_out[27] > 300.0, f"zh_ke3 voiceless onset wrong: {f0_out[24:30]}"
+
+          # 2. Verify RMS tail cutoff stops extending sustained syllable into quiet breath/reverb tail
+          f0_raw = np.full(60, 300.0, dtype=np.float32)  # Residual F0 stays > 0 even during breath tail
+          rms_50 = np.full(60, 0.20, dtype=np.float32)
+          rms_50[25:42] = 0.02  # -20dB quiet breath/reverb between word 0 (0..10) and word 1 (42..55)
+          s_ids, s_frs = server_soulx._post_process_aligned_spans_to_slots(
+              [(0, 10), (42, 55)], 60, f0_raw, rms_50fps=rms_50, sil_tol=4, min_sp=3, min_word_frames=4
+          )
+          assert -1 in s_ids, f"Expected <SP> breath after RMS tail drop, got {list(zip(s_ids, s_frs))}"
+          assert s_frs[0] <= 26, f"Word 0 bled into quiet breath tail: {list(zip(s_ids, s_frs))}"
+
+          # 3. Verify inter-phrase breath softener attenuates loud <SP> grunt cleanly without clipping syllables
+          sr, hop = 24000, 480
+          wav = np.ones(36 * hop, dtype=np.float32) * 0.5
+          pol = server_soulx._polish_phrase_transitions(wav, ["zh_mian4", "<SP>", "zh_ke3"], [12, 12, 12], sr=sr, hop=hop)
+          mid_sp = pol[16 * hop : 20 * hop]
+          assert float(np.max(np.abs(mid_sp))) < 0.06, f"Mid-<SP> grunt not softened: {np.max(np.abs(mid_sp))}"
+          assert float(np.mean(np.abs(pol[: 12 * hop]))) > 0.49, "Syllable 0 was touched!"
+          assert float(np.mean(np.abs(pol[24 * hop :]))) > 0.49, "Syllable 2 was touched!"
+          print("V8_PHRASE_END_POLISH_OK")
+          PY
+          docker run -d --name soulx8-test -p 9000:9000 ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v8
+          sleep 4
+          curl -fsS http://127.0.0.1:9000/health
+          echo ""
+          docker rm -f soulx8-test
+      - name: Push verified soulx-v8
+        run: docker push ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v8
