@@ -1,0 +1,120 @@
+name: Build & Self-Test SoulX-Singer Dual-Mode Image (soulx-v7 MMS-FA + Consonant F0)
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "server_soulx.py"
+      - "Dockerfile.soulx-v7"
+      - ".github/workflows/build-soulx-v7.yml"
+permissions:
+  contents: read
+  packages: write
+jobs:
+  build-soulx-v7:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/share/swift
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build soulx-v7 overlay from soulx-v6
+        run: docker build -f Dockerfile.soulx-v7 -t ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v7 .
+      - name: Verify MMS_FA API, forced alignment, consonant onset F0 adaptation & /health
+        run: |
+          docker run --rm -e SOULX_WEIGHTS_DIR=/tmp/test_weights ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v7 python - << 'PY'
+          import sys, tempfile
+          from pathlib import Path
+          import numpy as np
+          import soundfile as sf
+          sys.path.insert(0, "/app/SoulX-Singer")
+          import server_soulx
+          from soulxsinger.utils.data_processor import DataProcessor
+          from soulxsinger.utils.file_utils import load_config
+
+          assert server_soulx.SERVICE_VERSION == "2.3.0-soulx"
+          cfg = load_config("/app/SoulX-Singer/soulxsinger/config/soulxsinger.yaml")
+          dp = DataProcessor(
+              hop_size=cfg.audio.hop_size,
+              sample_rate=cfg.audio.sample_rate,
+              phoneset_path="/app/SoulX-Singer/soulxsinger/utils/phoneme/phone_set.json",
+              device="cpu",
+          )
+
+          # 1. Verify TorchAudio MMS_FA loads cleanly into GCS-safe cache and aligns 24kHz audio
+          server_soulx._ensure_mms_fa_loaded()
+          assert server_soulx._mms_fa_cache_path().is_file()
+          with tempfile.TemporaryDirectory() as td:
+              wav_p = Path(td) / "test_24k.wav"
+              # Create 29.5s synthetic 24kHz vocal-like signal with 4 voiced chorus phrases matching Qingtian LRC
+              sr = 24000
+              t = np.arange(int(29.5 * sr), dtype=np.float32) / sr
+              y = np.zeros_like(t)
+              f0 = np.zeros(int(29.5 * 50), dtype=np.float32)
+              phrases = [
+                  (0.35, 5.55, 290.0),
+                  (5.90, 13.70, 310.0),
+                  (14.32, 20.30, 360.0),
+                  (20.88, 28.05, 340.0),
+                  (28.35, 29.30, 280.0),
+              ]
+              for ta, tb, hz in phrases:
+                  ia, ib = int(ta * sr), int(tb * sr)
+                  y[ia:ib] = 0.25 * np.sin(2 * np.pi * hz * t[ia:ib]) + 0.12 * np.sin(4 * np.pi * hz * t[ia:ib])
+                  f0[int(ta * 50):int(tb * 50)] = hz
+              sf.write(str(wav_p), y, sr)
+
+              src_lrc = (
+                  "[00:00.35]刮风这天我试过握着你手\n"
+                  "[00:05.89]但偏偏雨渐渐大到我看你不见\n"
+                  "[00:14.32]还要多久我才能在你身边\n"
+                  "[00:20.88]等到放晴的那天也许我会比较好一点\n"
+                  "[00:28.31]从前从前有个人爱你很久"
+              )
+              lyrics = (
+                  "周末这天 我陪着主人吃面\n"
+                  "可偏偏 汤太烫 辣到我眼泪直转\n"
+                  "还要多久 才肯给我加个蛋\n"
+                  "等到吃完这碗面 也许我会跑得快一点"
+              )
+
+              meta = server_soulx._build_melody_locked_target_meta(
+                  f0, lyrics, src_lrc, "Mandarin", dp.phone2idx, gt_24k=wav_p, gt_f0_raw=f0
+              )
+              item = dp.process(dict(meta), None)
+              f0_len = len(meta["f0"].split())
+              dur_sum = sum(float(x) for x in meta["duration"].split())
+              f_counts = meta["frame_counts"]
+              phs = meta["phoneme"].split()
+              min_sung = min(nf for ph, nf in zip(phs, f_counts) if ph != "<SP>")
+              print(
+                  f"V7_MMS_FA_OK mode={meta['align_mode']} syls={meta['aligned_syllables']}/{meta['total_syllables']} "
+                  f"dur={dur_sum:.2f}s f0_len={f0_len} min_sung_f={min_sung} mel2note={item['mel2note'].shape[1]}"
+              )
+              assert meta["align_mode"] == "mms_fa", f"Expected mms_fa, got {meta['align_mode']}"
+              assert meta["aligned_syllables"] == 51
+              assert min_sung >= 4, f"Syllable too short for DataProcessor: {min_sung}"
+              assert abs(dur_sum - f0_len / 50.0) < 0.05, f"Timeline drift! {dur_sum} vs {f0_len/50.0}"
+              assert 15.0 <= dur_sum <= 30.5, f"Unexpected chorus duration: {dur_sum}"
+
+              # 2. Verify consonant onset F0 adaptation directly
+              f0_test = np.full(30, 320.0, dtype=np.float32)
+              f0_test[20:23] = 0.0  # Simulate inherited unvoiced onset before voiced 'mian'
+              f0_ad = server_soulx._adapt_f0_for_target_consonants(
+                  f0_test, ["zh_zhu3", "zh_kuai4", "zh_mian4"], [10, 10, 10]
+              )
+              assert f0_ad[0] == 0.0 and f0_ad[1] == 0.0 and f0_ad[2] > 300.0, f"zh_zhu3 onset wrong: {f0_ad[:5]}"
+              assert f0_ad[10] == 0.0 and f0_ad[11] == 0.0 and f0_ad[12] == 0.0 and f0_ad[13] > 300.0, f"zh_kuai4 onset wrong: {f0_ad[10:15]}"
+              assert f0_ad[20] > 300.0 and f0_ad[22] > 300.0, f"zh_mian4 voiced bridge wrong: {f0_ad[20:25]}"
+              print("CONSONANT_F0_ADAPT_OK")
+          PY
+          docker run -d --name soulx7-test -p 9000:9000 ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v7
+          sleep 4
+          curl -fsS http://127.0.0.1:9000/health
+          echo ""
+          docker rm -f soulx7-test
+      - name: Push verified soulx-v7
+        run: docker push ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v7
