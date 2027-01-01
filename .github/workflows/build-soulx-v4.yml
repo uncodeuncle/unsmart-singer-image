@@ -1,0 +1,64 @@
+name: Build & Self-Test SoulX-Singer Dual-Mode Image (soulx-v4)
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "server_soulx.py"
+      - "Dockerfile.soulx-v4"
+      - ".github/workflows/build-soulx-v4.yml"
+permissions:
+  contents: read
+  packages: write
+jobs:
+  build-soulx-v4:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/share/swift
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build soulx-v4 overlay from soulx-v3
+        run: docker build -f Dockerfile.soulx-v4 -t ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v4 .
+      - name: Verify phrase-locked alignment (intro vocalize skip + internal breaths + zero line drift)
+        run: |
+          docker run --rm ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v4 python - << 'PY'
+          import sys
+          sys.path.insert(0, "/app/SoulX-Singer")
+          import server_soulx
+          from soulxsinger.utils.data_processor import DataProcessor
+          from soulxsinger.utils.file_utils import load_config
+          cfg = load_config("/app/SoulX-Singer/soulxsinger/config/soulxsinger.yaml")
+          dp = DataProcessor(hop_size=cfg.audio.hop_size, sample_rate=cfg.audio.sample_rate, phoneset_path="/app/SoulX-Singer/soulxsinger/utils/phoneme/phone_set.json", device="cpu")
+          # Simulate qingtian-like chorus: 2-note 3.6s intro vocalize ("啊~~") + 4 lines with internal breaths
+          notes = [
+              (60, 1.9, 1), (62, 1.7, 2), (0, 0.55, 0),  # intro vocalize -> MUST BE SKIPPED!
+              # Line 1: 4 + 7 = 11 notes
+              *[(64, 0.32, 10+i) for i in range(4)], (0, 0.18, 0), *[(65, 0.32, 20+i) for i in range(7)], (0, 0.45, 0),
+              # Line 2: 3 + 3 + 7 = 13 notes
+              *[(67, 0.30, 30+i) for i in range(3)], (0, 0.22, 0), *[(65, 0.30, 40+i) for i in range(3)], (0, 0.22, 0), *[(64, 0.30, 50+i) for i in range(7)], (0, 0.50, 0),
+              # Line 3: 4 + 7 = 11 notes
+              *[(62, 0.32, 60+i) for i in range(4)], (0, 0.18, 0), *[(64, 0.32, 70+i) for i in range(7)], (0, 0.45, 0),
+              # Line 4: 7 + 9 = 16 notes
+              *[(65, 0.30, 80+i) for i in range(7)], (0, 0.20, 0), *[(67, 0.30, 90+i) for i in range(9)], (0, 0.50, 0),
+          ]
+          lyrics = "周末这天 我陪着主人吃面\n可偏偏 汤太烫 辣到我眼泪直转\n还要多久 才肯给我加个蛋\n等到吃完这碗面 也许我会跑得快一点"
+          res = server_soulx._align_lyrics_phrases_to_notes(notes, lyrics, "Mandarin", dp.phone2idx)
+          item = dp.process(dict(res), None)
+          print("PHRASE_LOCK_OK:", res["aligned_syllables"], "/", res["total_syllables"], "dur=", res["total_sec"], "skipped_intro=", res.get("skipped_intro"))
+          print("TEXT_HEAD:", res["text"][:100])
+          assert res["skipped_intro"] is True, "Intro vocalize was NOT skipped!"
+          assert res["aligned_syllables"] == 51
+          first_pitches = [int(p) for p in res["note_pitch"].split() if int(p) > 0]
+          assert first_pitches[0] == 64, f"Expected first sung pitch 64 (Line 1), got {first_pitches[0]}"
+          PY
+          docker run -d --name soulx4-test -p 9000:9000 ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v4
+          sleep 4
+          curl -fsS http://127.0.0.1:9000/health
+          echo ""
+          docker rm -f soulx4-test
+      - name: Push verified soulx-v4
+        run: docker push ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v4

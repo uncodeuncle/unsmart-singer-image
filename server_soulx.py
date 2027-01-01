@@ -37,7 +37,7 @@ if str(SOULX_DIR) not in sys.path:
 
 PRETRAINED_DIR = Path(os.environ.get("SOULX_WEIGHTS_DIR", "/app/pretrained_models"))
 API_TOKEN = os.environ.get("SINGER_API_TOKEN", "").strip()
-SERVICE_VERSION = "2.1.1-soulx"
+SERVICE_VERSION = "2.1.2-soulx"
 
 DEFAULT_KIRARA_REF_TEXT = "要和我打牌吗 好呀 等我把牌盒拿出来哦 我整理的可整齐了"
 
@@ -385,7 +385,7 @@ def _compute_midi_safe_shift(
     ref_med = float(np.median(pp))
     ref_p92 = float(np.percentile(pp, 92))
     ceil_midi = 69.0 + 12.0 * math.log2(max(220.0, float(ceiling_hz)) / 440.0)
-    target_med = min(63.0, ref_med - 1.5)  # ~311Hz sweet girl range
+    target_med = min(64.5, ref_med)  # match Kirara's sweet bright singing register (~330Hz)
     eff_ceil = min(ceil_midi, ref_p92 - 1.5 if ref_p92 > 57.0 else ceil_midi)
     desired = target_med - src_med
     max_safe = eff_ceil - src_p92
@@ -610,6 +610,179 @@ def _align_syllables_to_notes(
         "note_pitch": " ".join(str(p) for p in pitches),
         "note_type": " ".join(str(t) for t in types),
         "total_sec": round(sum(durs), 2),
+    }
+
+
+
+
+def _split_notes_into_phrases(
+    notes: list[tuple[int, float, int]],
+    pause_thresh: float = 0.28,
+) -> list[tuple[list[tuple[int, float, int]], float]]:
+    """Split ROSVOT notes into (phrase_notes, trailing_rest_sec) at breaths >= pause_thresh."""
+    phrases: list[tuple[list[tuple[int, float, int]], float]] = []
+    cur: list[tuple[int, float, int]] = []
+    for item in notes:
+        p, d = int(item[0]), float(item[1])
+        wid = int(item[2]) if len(item) >= 3 else 0
+        if p <= 0 and d >= pause_thresh:
+            if cur and any(x[0] > 0 for x in cur):
+                phrases.append((cur, d))
+                cur = []
+        else:
+            if p > 0 or cur:
+                cur.append((p, d, wid))
+    if cur and any(x[0] > 0 for x in cur):
+        phrases.append((cur, 0.28))
+    return phrases
+
+
+def _count_sung_slots(notes: list[tuple[int, float, int]]) -> int:
+    cnt, last_wid = 0, -1
+    for item in notes:
+        p = int(item[0])
+        wid = int(item[2]) if len(item) >= 3 else -1
+        if p <= 0:
+            last_wid = -1
+        else:
+            if not (wid > 0 and wid == last_wid):
+                cnt += 1
+                last_wid = wid
+    return cnt
+
+
+def _align_lyrics_phrases_to_notes(
+    notes: list[tuple[int, float, int]],
+    lyrics: str,
+    language: str,
+    phone2idx: dict[str, int],
+) -> dict[str, Any]:
+    """Phrase-locked line-by-line alignment:
+    1. Automatically skips leading non-lyric intro vocalizations (e.g. '啊~~~', <=3 slots & long avg dur)
+       so Line 1 always starts dead on Beat 1 of the actual melody.
+    2. Aligns each lyric line to matching musical phrase(s) so a +/-1 syllable nuance never cascades
+       or drifts across subsequent lines.
+    """
+    cleaned = re.sub(r"\[[^\]]{1,24}\]", "\n", lyrics or "")
+    raw_lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    line_syls = [_tokenize_lyrics_to_syllables(ln) for ln in raw_lines]
+    line_syls = [ls for ls in line_syls if ls]
+    all_syls = [s for ls in line_syls for s in ls]
+    if not all_syls:
+        raise ValueError("Empty lyrics")
+
+    phrases = _split_notes_into_phrases(notes, pause_thresh=0.28)
+    skipped_intro = False
+    first_line_len = len(line_syls[0]) if line_syls else len(all_syls)
+
+    # Drop leading sustained vocalize / pickup fragments (e.g., 1-3 long notes >= 0.70s avg, >= 1.4s total)
+    while len(phrases) > 1 and first_line_len >= 5:
+        p0_notes, _ = phrases[0]
+        sung_p0 = [x for x in p0_notes if x[0] > 0]
+        n_slots = _count_sung_slots(p0_notes)
+        tot_sung = sum(x[1] for x in sung_p0)
+        avg_slot = tot_sung / max(1, n_slots)
+        if n_slots <= 3 and (avg_slot >= 0.65 or tot_sung >= 1.5):
+            phrases.pop(0)
+            skipped_intro = True
+        else:
+            break
+
+    # Re-flatten remaining notes if single line or very few phrases
+    if len(line_syls) <= 1 or len(phrases) <= 1:
+        flat: list[tuple[int, float, int]] = []
+        for idx, (pn, rest_d) in enumerate(phrases):
+            flat.extend(pn)
+            if idx + 1 < len(phrases) and rest_d > 0:
+                flat.append((0, rest_d, 0))
+        res = _align_syllables_to_notes(flat or notes, all_syls, language, phone2idx, trim_after_last_syllable=True)
+        res["skipped_intro"] = skipped_intro
+        return res
+
+    # Phrase-locked greedy line alignment (keeps internal breaths, prevents cross-line drift!)
+    all_words: list[str] = []
+    all_durs: list[float] = []
+    all_pitches: list[int] = []
+    all_types: list[int] = []
+    aligned_total = 0
+    pi = 0
+    li = 0
+    while li < len(line_syls) and pi < len(phrases):
+        cur_syls = list(line_syls[li])
+        li += 1
+        cur_notes, trail_rest = list(phrases[pi][0]), float(phrases[pi][1])
+        pi += 1
+
+        # If a single musical phrase is much longer than one line (2 lines sung without a long pause), pull next line(s)
+        while li < len(line_syls) and _count_sung_slots(cur_notes) > int(round(len(cur_syls) * 1.45)):
+            cur_syls.extend(line_syls[li])
+            li += 1
+
+        # If the musical phrase was split by an internal breath (e.g. '可偏偏 <SP> 汤太烫 <SP> 辣到我眼泪直转'),
+        # merge subsequent short sub-phrases until slot count best matches cur_syls!
+        while pi < len(phrases):
+            cur_cnt = _count_sung_slots(cur_notes)
+            nxt_cnt = _count_sung_slots(phrases[pi][0])
+            if abs((cur_cnt + nxt_cnt) - len(cur_syls)) < abs(cur_cnt - len(cur_syls)):
+                if trail_rest > 0:
+                    cur_notes.append((0, min(0.45, trail_rest), 0))
+                cur_notes.extend(phrases[pi][0])
+                trail_rest = float(phrases[pi][1])
+                pi += 1
+            else:
+                break
+
+        # Align this locked line-block onto cur_notes cleanly (sustain final syllable if phrase has 1-2 extra tail notes)
+        sub_trim = _count_sung_slots(cur_notes) > len(cur_syls) + 2
+        sub = _align_syllables_to_notes(
+            cur_notes,
+            cur_syls,
+            language,
+            phone2idx,
+            trim_after_last_syllable=sub_trim,
+        )
+        aligned_total += int(sub["aligned_syllables"])
+        sw = sub["text"].split()
+        sd = [float(x) for x in sub["duration"].split()]
+        sp = [int(x) for x in sub["note_pitch"].split()]
+        st = [int(x) for x in sub["note_type"].split()]
+        # Strip trailing synthetic <SP> before adding the real inter-phrase breath
+        if sw and sw[-1] == "<SP>":
+            sw.pop(); sd.pop(); sp.pop(); st.pop()
+        all_words.extend(sw)
+        all_durs.extend(sd)
+        all_pitches.extend(sp)
+        all_types.extend(st)
+        if li < len(line_syls) and pi < len(phrases):
+            all_words.append("<SP>")
+            all_durs.append(max(0.18, min(0.55, trail_rest)))
+            all_pitches.append(0)
+            all_types.append(1)
+
+    if not all_words or all_words[-1] != "<SP>":
+        all_words.append("<SP>")
+        all_durs.append(0.30)
+        all_pitches.append(0)
+        all_types.append(1)
+
+    phs = _sanitize_phonemes(all_words, language, phone2idx)
+    for idx, ph in enumerate(phs):
+        if ph == "<SP>":
+            all_words[idx] = "<SP>"
+            all_pitches[idx] = 0
+            all_types[idx] = 1
+
+    return {
+        "language": language,
+        "aligned_syllables": aligned_total,
+        "total_syllables": len(all_syls),
+        "skipped_intro": skipped_intro,
+        "duration": " ".join(f"{d:.2f}" for d in all_durs),
+        "text": " ".join(all_words),
+        "phoneme": " ".join(phs),
+        "note_pitch": " ".join(str(p) for p in all_pitches),
+        "note_type": " ".join(str(t) for t in all_types),
+        "total_sec": round(sum(all_durs), 2),
     }
 
 
@@ -977,8 +1150,8 @@ async def adapt(
                         all_notes[0] = (0, 0.25, 0)
                     break
 
-                target_full = _align_syllables_to_notes(
-                    all_notes, syllables, eff_lang, dp.phone2idx, trim_after_last_syllable=True
+                target_full = _align_lyrics_phrases_to_notes(
+                    all_notes, clean_lyrics, eff_lang, dp.phone2idx
                 )
                 aligned_cnt = int(target_full["aligned_syllables"])
                 prompt_meta = _get_or_build_prompt_meta(pt_24k, ref_bytes, ref_text, dp.phone2idx)
