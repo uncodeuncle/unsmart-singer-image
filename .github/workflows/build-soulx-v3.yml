@@ -1,0 +1,63 @@
+name: Build & Self-Test SoulX-Singer Dual-Mode Image (soulx-v3)
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "server_soulx.py"
+      - "patch_rosvot.py"
+      - "Dockerfile.soulx-v3"
+      - ".github/workflows/build-soulx-v3.yml"
+permissions:
+  contents: read
+  packages: write
+jobs:
+  build-soulx-v3:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/share/swift
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build soulx-v3 overlay from soulx-v2
+        run: docker build -f Dockerfile.soulx-v3 -t ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v3 .
+      - name: Verify patched ROSVOT + slur-aware alignment + /health
+        run: |
+          docker run --rm ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v3 python - << 'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "/app/SoulX-Singer")
+          src = Path("/app/SoulX-Singer/preprocess/tools/note_transcription/model.py").read_text()
+          assert "word_bd[0].detach()" in src and "outputs['word_bd_pred']" not in src
+          import server_soulx
+          from soulxsinger.utils.data_processor import DataProcessor
+          from soulxsinger.utils.file_utils import load_config
+          cfg = load_config("/app/SoulX-Singer/soulxsinger/config/soulxsinger.yaml")
+          dp = DataProcessor(hop_size=cfg.audio.hop_size, sample_rate=cfg.audio.sample_rate, phoneset_path="/app/SoulX-Singer/soulxsinger/utils/phoneme/phone_set.json", device="cpu")
+          # Test slur-aware (pitch, dur, word_id) alignment where note 2+3 share word_id=2 (slur!)
+          notes = [
+              (0, 0.20, 0),
+              (60, 0.35, 1),
+              (62, 0.25, 2), (64, 0.30, 2),  # 2-note slur on syllable 2!
+              (65, 0.35, 3),
+              (67, 0.50, 4),
+              (0, 0.25, 0),
+              (67, 0.35, 5),
+              (65, 0.35, 6),
+          ]
+          syls = server_soulx._tokenize_lyrics_to_syllables("周末这天 我陪着")
+          aligned = server_soulx._align_syllables_to_notes(notes, syls, "Mandarin", dp.phone2idx, trim_after_last_syllable=True)
+          item = dp.process(dict(aligned), None)
+          print("SLUR_ALIGN_OK:", aligned["text"], "| types=", aligned["note_type"], "| frames=", item["mel2note"].shape[1])
+          assert "3" in aligned["note_type"].split(), "Expected slur note_type=3"
+          PY
+          docker run -d --name soulx3-test -p 9000:9000 ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v3
+          sleep 4
+          curl -fsS http://127.0.0.1:9000/health
+          echo ""
+          docker rm -f soulx3-test
+      - name: Push verified soulx-v3
+        run: docker push ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v3

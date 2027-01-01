@@ -37,7 +37,7 @@ if str(SOULX_DIR) not in sys.path:
 
 PRETRAINED_DIR = Path(os.environ.get("SOULX_WEIGHTS_DIR", "/app/pretrained_models"))
 API_TOKEN = os.environ.get("SINGER_API_TOKEN", "").strip()
-SERVICE_VERSION = "2.1.0-soulx"
+SERVICE_VERSION = "2.1.1-soulx"
 
 DEFAULT_KIRARA_REF_TEXT = "要和我打牌吗 好呀 等我把牌盒拿出来哦 我整理的可整齐了"
 
@@ -451,89 +451,140 @@ def _sanitize_phonemes(words: list[str], language: str, phone2idx: dict[str, int
     return safe
 
 
-def _clean_rosvot_notes(pitches: list[int], durs: list[float], min_note_dur: float = 0.09) -> list[tuple[int, float]]:
-    """Merge tiny accidental grace-note blips (<90ms) and consecutive rests into clean syllable-ready notes."""
-    raw = [(int(p), max(0.02, float(d))) for p, d in zip(pitches, durs)]
-    if not raw:
+def _clean_rosvot_notes(
+    pitches: list[int],
+    durs: list[float],
+    note2words: list[int] | None = None,
+    min_note_dur: float = 0.09,
+    word_id_offset: int = 0,
+) -> list[tuple[int, float, int]]:
+    """Return clean (pitch, dur, word_id) tuples preserving RWBD slur groupings and merging micro-blips."""
+    if not pitches or not durs:
         return []
-    merged: list[tuple[int, float]] = []
-    for p, d in raw:
-        if merged and p == 0 and merged[-1][0] == 0:
-            merged[-1] = (0, merged[-1][1] + d)
-        elif p > 0 and d < min_note_dur and merged and merged[-1][0] > 0:
-            # Absorb short onset blip into previous sung note
-            merged[-1] = (merged[-1][0], merged[-1][1] + d)
+    use_n2w = isinstance(note2words, list) and len(note2words) == len(pitches)
+    raw: list[tuple[int, float, int]] = []
+    auto_wid = 0
+    for idx, (p, d) in enumerate(zip(pitches, durs)):
+        pi = int(p)
+        df = max(0.02, float(d))
+        if pi <= 0:
+            raw.append((0, df, 0))
+        elif use_n2w:
+            wid = int(note2words[idx])
+            raw.append((pi, df, (wid + word_id_offset) if wid > 0 else 0))
         else:
-            merged.append((p, d))
-    # Also absorb leading short blip into next sung note
-    out: list[tuple[int, float]] = []
+            auto_wid += 1
+            raw.append((pi, df, auto_wid + word_id_offset))
+
+    merged: list[tuple[int, float, int]] = []
+    for p, d, w in raw:
+        if merged and p == 0 and merged[-1][0] == 0:
+            merged[-1] = (0, merged[-1][1] + d, 0)
+        elif p > 0 and d < min_note_dur and merged and merged[-1][0] > 0:
+            merged[-1] = (merged[-1][0], merged[-1][1] + d, merged[-1][2])
+        else:
+            merged.append((p, d, w))
+
+    out: list[tuple[int, float, int]] = []
     i = 0
     while i < len(merged):
-        p, d = merged[i]
+        p, d, w = merged[i]
         if p > 0 and d < min_note_dur and i + 1 < len(merged) and merged[i + 1][0] > 0:
-            np_, nd = merged[i + 1]
-            out.append((np_, d + nd))
+            np_, nd, nw = merged[i + 1]
+            out.append((np_, d + nd, nw))
             i += 2
         else:
-            out.append((p, d))
+            out.append((p, d, w))
             i += 1
     return out
 
 
 def _align_syllables_to_notes(
-    notes: list[tuple[int, float]],
+    notes: list[tuple[int, float, int]],
     syllables: list[str],
     language: str,
     phone2idx: dict[str, int],
     *,
     trim_after_last_syllable: bool = True,
 ) -> dict[str, Any]:
-    """Map user's exact syllables 1-to-1 onto ROSVOT melody notes, preserving exact pitches & pauses."""
+    """Map user's exact syllables onto ROSVOT+RWBD melody notes, preserving slurs (note_type=3), pitches & pauses."""
     if not notes or not syllables:
         raise ValueError("Empty melody notes or empty lyrics")
-    work = list(notes)
-    # If user wrote more syllables than available sung notes, split the longest sustained notes cleanly
-    sung_indices = [idx for idx, (p, _) in enumerate(work) if p > 0]
+    # Group consecutive sung notes sharing the same RWBD word_id into syllable slots
+    slots: list[list[tuple[int, float]]] = []
+    slot_is_rest: list[bool] = []
+    last_wid = -1
+    for item in notes:
+        p, d = int(item[0]), float(item[1])
+        wid = int(item[2]) if len(item) >= 3 else -1
+        if p <= 0:
+            if slot_is_rest and slot_is_rest[-1]:
+                slots[-1][0] = (0, slots[-1][0][1] + d)
+            else:
+                slots.append([(0, d)])
+                slot_is_rest.append(True)
+            last_wid = -1
+        else:
+            if wid > 0 and wid == last_wid and slots and not slot_is_rest[-1]:
+                slots[-1].append((p, d))
+            else:
+                slots.append([(p, d)])
+                slot_is_rest.append(False)
+                last_wid = wid
+
+    # If user wrote more syllables than available sung slots, first split multi-note slurs then long notes
+    def _sung_slot_idxs():
+        return [i for i, is_r in enumerate(slot_is_rest) if not is_r]
+
     guard = 0
-    while len(sung_indices) < len(syllables) and guard < 200:
+    while len(_sung_slot_idxs()) < len(syllables) and guard < 200:
         guard += 1
-        # Pick longest sung note >= 0.28s
-        best_i = max(sung_indices, key=lambda idx: work[idx][1]) if sung_indices else -1
-        if best_i < 0 or work[best_i][1] < 0.24:
+        s_idxs = _sung_slot_idxs()
+        slur_idxs = [i for i in s_idxs if len(slots[i]) > 1]
+        if slur_idxs:
+            bi = max(slur_idxs, key=lambda i: len(slots[i]))
+            grp = slots[bi]
+            mid = len(grp) // 2
+            slots[bi : bi + 1] = [grp[:mid], grp[mid:]]
+            slot_is_rest[bi : bi + 1] = [False, False]
+            continue
+        bi = max(s_idxs, key=lambda i: slots[i][0][1]) if s_idxs else -1
+        if bi < 0 or slots[bi][0][1] < 0.24:
             break
-        p, d = work[best_i]
-        work[best_i : best_i + 1] = [(p, round(d * 0.5, 3)), (p, round(d * 0.5, 3))]
-        sung_indices = [idx for idx, (pp, _) in enumerate(work) if pp > 0]
+        p, d = slots[bi][0]
+        slots[bi : bi + 1] = [[(p, round(d * 0.5, 3))], [(p, round(d * 0.5, 3))]]
+        slot_is_rest[bi : bi + 1] = [False, False]
 
     words: list[str] = []
     durs: list[float] = []
     pitches: list[int] = []
     types: list[int] = []
     syl_i = 0
-    for p, d in work:
-        if p <= 0:
+    for grp, is_rest in zip(slots, slot_is_rest):
+        if is_rest:
             words.append("<SP>")
-            durs.append(max(0.06, float(d)))
+            durs.append(max(0.06, float(grp[0][1])))
             pitches.append(0)
             types.append(1)
         else:
             if syl_i < len(syllables):
-                words.append(syllables[syl_i])
-                durs.append(max(0.08, float(d)))
-                pitches.append(int(p))
-                types.append(2)
+                w = syllables[syl_i]
                 syl_i += 1
+                for k, (p, d) in enumerate(grp):
+                    words.append(w)
+                    durs.append(max(0.08, float(d)))
+                    pitches.append(int(p))
+                    types.append(2 if k == 0 else 3)
             elif trim_after_last_syllable:
                 break
             else:
-                # Sustain final syllable across remaining notes in prompt mode
-                words.append(syllables[-1])
-                durs.append(max(0.08, float(d)))
-                pitches.append(int(p))
-                types.append(3)
+                for p, d in grp:
+                    words.append(syllables[-1])
+                    durs.append(max(0.08, float(d)))
+                    pitches.append(int(p))
+                    types.append(3)
 
     if trim_after_last_syllable:
-        # Ensure clean trailing silence breath (0.28s)
         if not words or words[-1] != "<SP>":
             words.append("<SP>")
             durs.append(0.28)
@@ -543,7 +594,6 @@ def _align_syllables_to_notes(
             durs[-1] = min(0.45, max(0.22, durs[-1]))
 
     phs = _sanitize_phonemes(words, language, phone2idx)
-    # If any syllable fell back to <SP>, sync its pitch/type to <SP>
     for idx, ph in enumerate(phs):
         if ph == "<SP>":
             words[idx] = "<SP>"
@@ -563,8 +613,8 @@ def _align_syllables_to_notes(
     }
 
 
-def _extract_rosvot_notes_only(wav_path: Path, item_name: str = "seg") -> list[tuple[int, float]]:
-    """Run ROSVOT + RWBD (no ASR!) to extract clean MIDI note pitches & durations."""
+def _extract_rosvot_notes_only(wav_path: Path, item_name: str = "seg", word_id_offset: int = 0) -> list[tuple[int, float, int]]:
+    """Run ROSVOT + RWBD (no ASR!) to extract clean MIDI notes & slur groupings."""
     from preprocess.tools.note_transcription.model import infer_sample
 
     nt = _MODELS["note"]
@@ -578,7 +628,12 @@ def _extract_rosvot_notes_only(wav_path: Path, item_name: str = "seg") -> list[t
         no_save_npy=True,
         verbose=False,
     )
-    return _clean_rosvot_notes(rosvot_out.get("pitches") or [], rosvot_out.get("note_durs") or [])
+    return _clean_rosvot_notes(
+        rosvot_out.get("pitches") or [],
+        rosvot_out.get("note_durs") or [],
+        rosvot_out.get("note2words"),
+        word_id_offset=word_id_offset,
+    )
 
 
 def _get_or_build_prompt_meta(pt_24k: Path, ref_bytes: bytes, ref_text: str, phone2idx: dict[str, int]) -> dict[str, Any]:
@@ -588,7 +643,7 @@ def _get_or_build_prompt_meta(pt_24k: Path, ref_bytes: bytes, ref_text: str, pho
     if cached is not None:
         return dict(cached)
     notes = _extract_rosvot_notes_only(pt_24k, item_name="prompt")
-    if not any(p > 0 for p, _ in notes):
+    if not any(item[0] > 0 for item in notes):
         raise RuntimeError("ROSVOT could not detect voiced notes in reference prompt audio")
     syls = _tokenize_lyrics_to_syllables(txt)
     lang = _detect_language(txt, "auto")
@@ -902,7 +957,7 @@ async def adapt(
                 wav_data, _ = sf.read(str(gt_24k), dtype="float32")
                 if wav_data.ndim > 1:
                     wav_data = wav_data[:, 0]
-                all_notes: list[tuple[int, float]] = []
+                all_notes: list[tuple[int, float, int]] = []
                 chunk_samples = int(24.0 * sr)
                 for ci, st_idx in enumerate(range(0, len(wav_data), chunk_samples)):
                     part = wav_data[st_idx : st_idx + chunk_samples]
@@ -910,16 +965,16 @@ async def adapt(
                         continue
                     part_p = wdir / f"rosvot_part_{ci}.wav"
                     sf.write(str(part_p), part, sr)
-                    part_notes = _extract_rosvot_notes_only(part_p, item_name=f"target_{ci}")
+                    part_notes = _extract_rosvot_notes_only(part_p, item_name=f"target_{ci}", word_id_offset=ci * 10000)
                     all_notes.extend(part_notes)
 
-                if not any(p > 0 for p, _ in all_notes):
+                if not any(item[0] > 0 for item in all_notes):
                     raise RuntimeError("No singable melody notes detected in source song vocal")
 
                 # Strip leading long instrumental rest so custom lyrics start cleanly
                 while all_notes and all_notes[0][0] == 0:
                     if all_notes[0][1] > 0.35:
-                        all_notes[0] = (0, 0.25)
+                        all_notes[0] = (0, 0.25, 0)
                     break
 
                 target_full = _align_syllables_to_notes(

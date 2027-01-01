@@ -1,0 +1,5 @@
+FROM ghcr.io/uncodeuncle/unsmart-singer-image:soulx-v2
+
+COPY patch_rosvot.py /tmp/patch_rosvot.py
+RUN python /tmp/patch_rosvot.py && rm -f /tmp/patch_rosvot.py
+COPY server_soulx.py /app/server_soulx.py
